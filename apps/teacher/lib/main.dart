@@ -21,6 +21,7 @@ Future<void> main() async {
       child: ProviderScope(
         overrides: [
           localStorageServiceProvider.overrideWithValue(localStorage),
+          shellConfigProvider.overrideWithValue(teacherShellConfig),
           // Clear Bunny Stream API key from keystore on teacher sign-out.
           authServiceProvider.overrideWith(
             (ref) => AuthService(
@@ -35,6 +36,73 @@ Future<void> main() async {
     ),
   );
 }
+
+const teacherShellConfig = ShellConfig(
+  titleKey: 'app_name_teacher',
+  homeRoute: Routes.teacherOverview,
+  destinations: [
+    ShellDestination(
+      route: Routes.teacherOverview,
+      labelKey: 'overview_title',
+      icon: Icons.dashboard,
+    ),
+    ShellDestination(
+      route: Routes.teacherCourses,
+      labelKey: 'teacher_nav_courses',
+      icon: Icons.menu_book,
+    ),
+    ShellDestination(
+      route: Routes.teacherExams,
+      labelKey: 'exams_title',
+      icon: Icons.quiz,
+    ),
+    ShellDestination(
+      route: Routes.teacherCodes,
+      labelKey: 'unlocks_generate_codes',
+      icon: Icons.qr_code_2,
+    ),
+    ShellDestination(
+      route: Routes.teacherQuestions,
+      labelKey: 'questions_bank_title',
+      icon: Icons.library_books,
+    ),
+    ShellDestination(
+      route: Routes.teacherReviewQueue,
+      labelKey: 'review_queue_title',
+      icon: Icons.fact_check,
+    ),
+    ShellDestination(
+      route: Routes.teacherStudents,
+      labelKey: 'students_title',
+      icon: Icons.people,
+    ),
+    ShellDestination(
+      route: Routes.teacherAnnouncements,
+      labelKey: 'announcements_title',
+      icon: Icons.campaign,
+    ),
+    ShellDestination(
+      route: Routes.teacherExports,
+      labelKey: 'teacher_nav_exports',
+      icon: Icons.file_download,
+    ),
+    ShellDestination(
+      route: Routes.teacherAssistants,
+      labelKey: 'staff_assistants_title',
+      icon: Icons.admin_panel_settings,
+    ),
+    ShellDestination(
+      route: Routes.teacherAuditLog,
+      labelKey: 'audit_title',
+      icon: Icons.history,
+    ),
+    ShellDestination(
+      route: Routes.teacherSettings,
+      labelKey: 'settings_title',
+      icon: Icons.settings,
+    ),
+  ],
+);
 
 class TeacherApp extends ConsumerWidget {
   const TeacherApp({super.key});
@@ -60,10 +128,19 @@ class TeacherApp extends ConsumerWidget {
               maxScaleFactor: Dimensions.maxTextScale,
             ),
           ),
-          child: child ?? const SizedBox.shrink(),
+          child: Consumer(
+            builder: (context, ref, _) {
+              final online = ref.watch(isOnlineProvider).valueOrNull ?? true;
+              return Column(
+                children: [
+                  ConnectivityBanner(isOnline: online),
+                  Expanded(child: child ?? const SizedBox.shrink()),
+                ],
+              );
+            },
+          ),
         );
       },
     );
   }
 }
-

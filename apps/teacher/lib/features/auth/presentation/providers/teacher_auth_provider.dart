@@ -25,6 +25,26 @@ final teacherAuthGateProvider = Provider<AuthGateStatus>((ref) {
   return AuthGateLogic.evaluateStaff(session: session, staff: staff);
 });
 
+/// Creates `staffRequests/{uid}` once when a signed-in non-staff user waits
+/// for activation, watching `ownStaffProvider` so approval switches live.
+final ensureActivationRequestProvider = FutureProvider<void>((ref) async {
+  final session = ref.watch(teacherAuthSessionProvider).valueOrNull;
+  if (session == null) return;
+  final staffAsync = ref.watch(ownStaffProvider);
+  if (!staffAsync.hasValue) return;
+  if (staffAsync.valueOrNull != null) return;
+  final requestAsync = ref.watch(ownStaffRequestProvider);
+  if (requestAsync.isLoading || !requestAsync.hasValue) return;
+  if (requestAsync.valueOrNull != null) return;
+  final displayName = session.displayName?.trim() ?? '';
+  final fallbackName = session.email.split('@').first;
+  await ref.read(staffServiceProvider).createStaffRequest(
+        uid: session.uid,
+        name: displayName.isEmpty ? fallbackName : displayName,
+        email: session.email,
+      );
+});
+
 class TeacherAuthActionNotifier extends AsyncNotifier<void> {
   @override
   Future<void> build() async {}
