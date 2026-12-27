@@ -17,11 +17,17 @@ class ExamService {
     required this._repository,
     required this._serverClock,
     required this._logAudit,
+    this.onPublished,
+    this.onGraded,
+    this.onReviewFinished,
   });
 
   final ExamRepository _repository;
   final ServerClock _serverClock;
   final Future<void> Function(String, String, String, Map<String, dynamic>) _logAudit;
+  final Future<void> Function(Exam exam)? onPublished;
+  final Future<void> Function(Exam exam, List<ExamSubmission> submissions)? onGraded;
+  final Future<void> Function(String studentUid, String submissionId)? onReviewFinished;
 
   /// Starts an exam online while window is open and stores the local marker.
   FutureResult<({ExamSubmission submission, DateTime deadline})> startExam({
@@ -150,6 +156,7 @@ class ExamService {
           );
           if (markRes.isLeft()) return markRes.map((_) => done);
           await _logAudit('gradeExam', 'exam', exam.id, {'gradedCount': done});
+          await onGraded?.call(exam, subs);
           return Right(done);
         });
       });
@@ -203,10 +210,13 @@ class ExamService {
     );
     await res.fold(
       (_) async {},
-      (_) => _logAudit('finishExamReview', 'examSubmission', submission.id, {
-        'manualScore': manual,
-        'finalScore': finalScore,
-      }),
+      (_) async {
+        await _logAudit('finishExamReview', 'examSubmission', submission.id, {
+          'manualScore': manual,
+          'finalScore': finalScore,
+        });
+        await onReviewFinished?.call(submission.studentId, submission.id);
+      },
     );
     return res;
   }
@@ -222,6 +232,74 @@ class ExamService {
 
   FutureResult<List<Exam>> getExams({required bool publishedOnly, int? limit}) =>
       _repository.getExams(publishedOnly: publishedOnly, limit: limit);
+
+  FutureResult<Exam?> getExam(String examId) => _repository.getExam(examId);
+
+  FutureResult<Exam> saveExam(Exam exam) => _repository.saveExam(exam);
+
+  FutureResult<Unit> saveDraftQuestions({
+    required String examId,
+    required List<ExamQuestion> questions,
+  }) =>
+      _repository.saveDraftQuestions(examId: examId, questions: questions);
+
+  FutureResult<Unit> publishExam({
+    required Exam exam,
+    required List<ExamQuestion> questions,
+    required ExamKey key,
+  }) async {
+    if (questions.isEmpty) {
+      return Left(Failure.validation('error_validation'));
+    }
+    final saved = await _repository.saveDraftQuestions(
+      examId: exam.id,
+      questions: questions,
+    );
+    if (saved.isLeft()) return saved;
+    final res = await _repository.publishExam(
+      exam: exam,
+      questions: questions,
+      key: key,
+    );
+    await res.fold(
+      (_) async {},
+      (_) async {
+        await _logAudit('publishExam', 'exam', exam.id, {'title': exam.title});
+        await onPublished?.call(exam);
+      },
+    );
+    return res;
+  }
+
+  FutureResult<Unit> ensureNoSubmissions(String examId) =>
+      _repository.ensureNoSubmissions(examId);
+
+  FutureResult<Unit> unpublishExam(String examId) async {
+    final res = await _repository.unpublishExam(examId);
+    await res.fold(
+      (_) async {},
+      (_) => _logAudit('unpublishExam', 'exam', examId, {}),
+    );
+    return res;
+  }
+
+  FutureResult<Unit> deleteDraftExam(String examId) async {
+    final res = await _repository.deleteDraftExam(examId);
+    await res.fold(
+      (_) async {},
+      (_) => _logAudit('deleteExam', 'exam', examId, {}),
+    );
+    return res;
+  }
+
+  FutureResult<ExamKey?> getExamKey(String examId) =>
+      _repository.getExamKey(examId);
+
+  FutureResult<ExamSubmission?> getSubmission(String submissionId) =>
+      _repository.getSubmission(submissionId);
+
+  FutureResult<List<ExamSubmission>> getSubmissionsForExam(String examId) =>
+      _repository.getSubmissionsForExam(examId);
 
   FutureResult<List<ExamQuestion>> getQuestions(String examId) =>
       _repository.getQuestions(examId);

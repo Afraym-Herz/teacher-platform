@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import '../../../../core/errors/failure.dart';
 import '../../../../core/errors/firebase_exception_mapper.dart';
 import '../../../../core/result/result.dart';
 import '../../../../core/services/local_storage_service.dart';
@@ -376,6 +377,9 @@ class FirebaseExamRepository implements ExamRepository {
     try {
       return Right(await action());
     } catch (error) {
+      if (error is StateError && error.message == 'has_submissions') {
+        return Left(Failure.conflict('exams_has_submissions'));
+      }
       return Left(mapUnknownException(error));
     }
   }

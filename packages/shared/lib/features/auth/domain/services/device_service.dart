@@ -1,4 +1,4 @@
-import '../../../../core/errors/failure.dart';
+﻿import '../../../../core/errors/failure.dart';
 import '../../../../core/result/result.dart';
 import '../entities/app_user.dart';
 import '../repositories/student_profile_repository.dart';
@@ -8,10 +8,17 @@ class DeviceService {
   const DeviceService({
     required this._profileRepository,
     required this._resolveDeviceId,
+    this._logAudit,
   });
 
   final StudentProfileRepository _profileRepository;
   final Future<String> Function() _resolveDeviceId;
+  final Future<void> Function(
+    String action,
+    String targetType,
+    String targetId,
+    Map<String, dynamic> details,
+  )? _logAudit;
 
   /// Binds the current device if unset, or fails with `DEVICE_MISMATCH`.
   FutureResult<Unit> registerOrVerifyDevice(AppUser profile) async {
@@ -30,6 +37,9 @@ class DeviceService {
 
   Stream<AppUser?> watchProfile(String uid) =>
       _profileRepository.watchProfile(uid);
+
+  FutureResult<AppUser?> getProfile(String uid) =>
+      _profileRepository.getProfile(uid);
 
   FutureResult<AppUser> createProfile({
     required String uid,
@@ -56,6 +66,12 @@ class DeviceService {
       );
 
   /// Staff-only reset clearing `users/{uid}.deviceId`.
-  FutureResult<Unit> resetDevice(String studentUid) =>
-      _profileRepository.resetDevice(studentUid);
+  FutureResult<Unit> resetDevice(String studentUid) async {
+    final res = await _profileRepository.resetDevice(studentUid);
+    await res.fold(
+      (_) async {},
+      (_) => _logAudit?.call('resetDevice', 'user', studentUid, {}),
+    );
+    return res;
+  }
 }
