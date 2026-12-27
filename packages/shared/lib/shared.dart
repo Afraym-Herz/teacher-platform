@@ -1,14 +1,21 @@
 library;
 
+export 'package:animate_do/animate_do.dart' show FadeInUp, ZoomIn;
+
 // Core
+export 'core/custom/app_async_view.dart';
 export 'core/custom/app_button.dart';
 export 'core/custom/app_dropdown_field.dart';
 export 'core/custom/app_feature_header.dart';
+export 'core/custom/app_paged_list.dart';
+export 'core/custom/app_password_field.dart';
 export 'core/custom/app_section_card.dart';
 export 'core/custom/app_snack_bar.dart';
 export 'core/custom/app_text_field.dart';
+export 'core/custom/confirm_action.dart';
 export 'core/custom/connectivity_banner.dart';
 export 'core/custom/not_found_screen.dart';
+export 'core/custom/offline_guard.dart';
 export 'core/custom/pagination_controls.dart';
 export 'core/custom/update_required_screen.dart';
 export 'core/di/core_providers.dart';
@@ -24,6 +31,7 @@ export 'core/routing/animation_route.dart';
 export 'core/routing/app_router.dart';
 export 'core/routing/routes.dart';
 export 'core/routing/shell/main_shell_screen.dart';
+export 'core/routing/shell/shell_config.dart';
 export 'core/server_time/server_clock.dart';
 export 'core/server_time/server_time_service.dart';
 export 'core/services/connectivity_service.dart';
