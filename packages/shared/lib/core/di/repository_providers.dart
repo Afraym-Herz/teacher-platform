@@ -1,4 +1,4 @@
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+﻿import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../features/audit/data/repositories/firebase_audit_repository.dart';
 import '../../features/audit/domain/repositories/audit_repository.dart';
@@ -26,6 +26,7 @@ import '../../features/homework/data/repositories/firebase_homework_repository.d
 import '../../features/homework/domain/repositories/homework_repository.dart';
 import '../../features/homework/domain/services/homework_service.dart';
 import '../../features/notifications/data/repositories/firebase_notification_repository.dart';
+import '../../features/notifications/domain/entities/notification_entities.dart';
 import '../../features/notifications/domain/repositories/notification_repository.dart';
 import '../../features/notifications/domain/services/notification_service.dart';
 import '../../features/questions/data/repositories/firebase_question_bank_repository.dart';
@@ -150,6 +151,7 @@ final deviceServiceProvider = Provider<DeviceService>(
   (ref) => DeviceService(
     profileRepository: ref.watch(studentProfileRepositoryProvider),
     resolveDeviceId: () => ref.read(deviceIdServiceProvider).getHashedDeviceId(),
+    logAudit: _makeAuditLogger(ref),
   ),
 );
 
@@ -161,7 +163,10 @@ final staffServiceProvider = Provider<StaffService>(
 );
 
 final courseServiceProvider = Provider<CourseService>(
-  (ref) => CourseService(ref.watch(courseRepositoryProvider)),
+  (ref) => CourseService(
+    ref.watch(courseRepositoryProvider),
+    auditLogger: _makeAuditLogger(ref),
+  ),
 );
 
 final videoServiceProvider = Provider<VideoService>(
@@ -172,12 +177,22 @@ final unlockServiceProvider = Provider<UnlockService>(
   (ref) => UnlockService(
     repository: ref.watch(unlockRepositoryProvider),
     logAudit: _makeAuditLogger(ref),
+    onUnlockGranted: (studentUid, lessonId) async {
+      await ref.read(notificationServiceProvider).sendToStudent(
+            uid: studentUid,
+            title: 'Lesson unlocked',
+            body: 'A lesson has been unlocked for you.',
+            type: NotificationType.unlock,
+            refId: lessonId,
+          );
+    },
   ),
 );
 
 final questionBankServiceProvider = Provider<QuestionBankService>(
   (ref) => QuestionBankService(
     repository: ref.watch(questionBankRepositoryProvider),
+    logAudit: _makeAuditLogger(ref),
   ),
 );
 
@@ -186,6 +201,29 @@ final homeworkServiceProvider = Provider<HomeworkService>(
     repository: ref.watch(homeworkRepositoryProvider),
     serverClock: ref.watch(serverClockProvider),
     logAudit: _makeAuditLogger(ref),
+    onPublished: (homework) async {
+      if (homework.isRevision) return;
+      final uidsRes =
+          await ref.read(studentAdminServiceProvider).getAllActiveStudentUids();
+      final uids = uidsRes.getOrElse(() => const []);
+      if (uids.isEmpty) return;
+      await ref.read(notificationServiceProvider).fanOutToStudents(
+            studentUids: uids,
+            title: 'New homework',
+            body: homework.title,
+            type: NotificationType.newHomework,
+            refId: homework.id,
+          );
+    },
+    onReviewFinished: (studentUid, submissionId) async {
+      await ref.read(notificationServiceProvider).sendToStudent(
+            uid: studentUid,
+            title: 'Homework graded',
+            body: 'Your homework has been reviewed and graded.',
+            type: NotificationType.homeworkGraded,
+            refId: submissionId,
+          );
+    },
   ),
 );
 
@@ -194,6 +232,41 @@ final examServiceProvider = Provider<ExamService>(
     repository: ref.watch(examRepositoryProvider),
     serverClock: ref.watch(serverClockProvider),
     logAudit: _makeAuditLogger(ref),
+    onPublished: (exam) async {
+      final uidsRes =
+          await ref.read(studentAdminServiceProvider).getAllActiveStudentUids();
+      final uids = uidsRes.getOrElse(() => const []);
+      if (uids.isEmpty) return;
+      await ref.read(notificationServiceProvider).fanOutToStudents(
+            studentUids: uids,
+            title: 'New exam',
+            body: exam.title,
+            type: NotificationType.newExam,
+            refId: exam.id,
+          );
+    },
+    onGraded: (exam, submissions) async {
+      final notified = <String>{};
+      for (final sub in submissions) {
+        if (!notified.add(sub.studentId)) continue;
+        await ref.read(notificationServiceProvider).sendToStudent(
+              uid: sub.studentId,
+              title: 'Exam graded',
+              body: exam.title,
+              type: NotificationType.examGraded,
+              refId: sub.id,
+            );
+      }
+    },
+    onReviewFinished: (studentUid, submissionId) async {
+      await ref.read(notificationServiceProvider).sendToStudent(
+            uid: studentUid,
+            title: 'Exam result updated',
+            body: 'Your exam has been reviewed and graded.',
+            type: NotificationType.examGraded,
+            refId: submissionId,
+          );
+    },
   ),
 );
 

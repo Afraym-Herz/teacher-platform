@@ -9,6 +9,7 @@ import '../services/connectivity_service.dart';
 import '../services/device_id_service.dart';
 import '../services/hash_service.dart';
 import '../services/local_storage_service.dart';
+import '../services/pdf_export_service.dart';
 import '../services/remote_config_service.dart';
 import '../services/secure_storage_service.dart';
 
@@ -57,4 +58,7 @@ final remoteConfigServiceProvider =
 final updateRequiredProvider = FutureProvider<bool>(
   (ref) => ref.watch(remoteConfigServiceProvider).isUpdateRequired(),
 );
+
+final pdfExportServiceProvider =
+    Provider<PdfExportService>((_) => const SimplePdfExportService());
 

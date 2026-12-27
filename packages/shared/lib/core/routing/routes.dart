@@ -45,6 +45,7 @@ abstract final class Routes {
   static const String teacherQuestionEditor = '/manage/questions/:questionId';
   static const String teacherQuestionImport = '/manage/questions/import';
   static const String teacherHomeworkBuilder = '/manage/homeworks/:homeworkId';
+  static const String teacherExams = '/manage/exams';
   static const String teacherExamBuilder = '/manage/exams/:examId';
   static const String teacherGradeExam = '/manage/exams/:examId/grade';
   static const String teacherReviewQueue = '/manage/review-queue';
