@@ -21,12 +21,61 @@ Future<void> main() async {
       child: ProviderScope(
         overrides: [
           localStorageServiceProvider.overrideWithValue(localStorage),
+          shellConfigProvider.overrideWithValue(studentShellConfig),
         ],
         child: const StudentApp(),
       ),
     ),
   );
 }
+
+const studentShellConfig = ShellConfig(
+  titleKey: 'app_name_student',
+  homeRoute: Routes.home,
+  destinations: [
+    ShellDestination(route: Routes.home, labelKey: 'home_title', icon: Icons.home),
+    ShellDestination(
+      route: Routes.myCourses,
+      labelKey: 'courses_my_courses',
+      icon: Icons.menu_book,
+    ),
+    ShellDestination(
+      route: Routes.myVideos,
+      labelKey: 'videos_my_videos',
+      icon: Icons.play_circle,
+    ),
+    ShellDestination(
+      route: Routes.homeworkHistory,
+      labelKey: 'homework_history',
+      icon: Icons.assignment,
+    ),
+    ShellDestination(
+      route: Routes.exams,
+      labelKey: 'exams_title',
+      icon: Icons.quiz,
+    ),
+    ShellDestination(
+      route: Routes.grades,
+      labelKey: 'grades_title',
+      icon: Icons.grade,
+    ),
+    ShellDestination(
+      route: Routes.notifications,
+      labelKey: 'notifications_title',
+      icon: Icons.notifications,
+    ),
+    ShellDestination(
+      route: Routes.announcements,
+      labelKey: 'announcements_title',
+      icon: Icons.campaign,
+    ),
+    ShellDestination(
+      route: Routes.settings,
+      labelKey: 'settings_title',
+      icon: Icons.settings,
+    ),
+  ],
+);
 
 class StudentApp extends ConsumerWidget {
   const StudentApp({super.key});
@@ -52,10 +101,19 @@ class StudentApp extends ConsumerWidget {
               maxScaleFactor: Dimensions.maxTextScale,
             ),
           ),
-          child: child ?? const SizedBox.shrink(),
+          child: Consumer(
+            builder: (context, ref, _) {
+              final online = ref.watch(isOnlineProvider).valueOrNull ?? true;
+              return Column(
+                children: [
+                  ConnectivityBanner(isOnline: online),
+                  Expanded(child: child ?? const SizedBox.shrink()),
+                ],
+              );
+            },
+          ),
         );
       },
     );
   }
 }
-
