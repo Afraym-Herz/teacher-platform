@@ -31,6 +31,9 @@ final studentAuthGateProvider = FutureProvider<AuthGateStatus>((ref) async {
   );
 });
 
+/// Scoped visibility state for auth password fields.
+final studentPasswordVisibleProvider = StateProvider<bool>((_) => false);
+
 /// Handles email/password, Google sign-in, register, reset, verification.
 class StudentAuthActionNotifier extends AsyncNotifier<void> {
   @override
@@ -81,7 +84,19 @@ class StudentAuthActionNotifier extends AsyncNotifier<void> {
   Future<Result<Unit>> sendPasswordReset(String email) =>
       ref.read(authServiceProvider).sendPasswordReset(email);
 
+  /// Reloads the Firebase user (e.g. after clicking the verification email).
+  Future<Result<AuthSession?>> reloadSession() async {
+    final res = await ref.read(authServiceProvider).reloadSession();
+    if (res.getOrElse(() => null)?.emailVerified ?? false) {
+      ref.invalidate(studentAuthSessionProvider);
+    }
+    ref.invalidate(studentAuthGateProvider);
+    return res;
+  }
+
   Future<Result<Unit>> signOut() => ref.read(authServiceProvider).signOut();
+
+  void refreshGate() => ref.invalidate(studentAuthGateProvider);
 }
 
 final studentAuthActionProvider =
