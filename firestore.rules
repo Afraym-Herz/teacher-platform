@@ -1,0 +1,506 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -----------------------------------------------------------------------
+    // Cross-cutting helpers
+    // -----------------------------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function staffDoc() {
+      return get(/databases/$(database)/documents/staff/$(request.auth.uid));
+    }
+
+    function isStaff() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/staff/$(request.auth.uid))
+        && staffDoc().data.isActive == true;
+    }
+
+    function isTeacher() {
+      return isStaff() && staffDoc().data.role == 'teacher';
+    }
+
+    function userDoc(uid) {
+      return get(/databases/$(database)/documents/users/$(uid));
+    }
+
+    function isActiveStudent() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && userDoc(request.auth.uid).data.status == 'active';
+    }
+
+    function isActive() {
+      return isStaff() || isActiveStudent();
+    }
+
+    function isCoursePublished(courseId) {
+      return exists(/databases/$(database)/documents/courses/$(courseId))
+        && get(/databases/$(database)/documents/courses/$(courseId)).data.isPublished == true;
+    }
+
+    function lessonDoc(lessonId) {
+      return get(/databases/$(database)/documents/lessons/$(lessonId));
+    }
+
+    function canAccessLesson(lessonId) {
+      return isActiveStudent()
+        && exists(/databases/$(database)/documents/lessons/$(lessonId))
+        && lessonDoc(lessonId).data.isPublished == true
+        && isCoursePublished(lessonDoc(lessonId).data.courseId);
+    }
+
+    function isUnlocked(lessonId) {
+      return exists(
+        /databases/$(database)/documents/users/$(request.auth.uid)/unlocks/$(lessonId)
+      );
+    }
+
+    function homeworkDoc(homeworkId) {
+      return get(/databases/$(database)/documents/homeworks/$(homeworkId));
+    }
+
+    function effectiveHomeworkDueAt(homeworkId, uid) {
+      return exists(/databases/$(database)/documents/users/$(uid)/deadlines/$(homeworkId))
+        ? get(/databases/$(database)/documents/users/$(uid)/deadlines/$(homeworkId)).data.dueAt
+        : homeworkDoc(homeworkId).data.dueAt;
+    }
+
+    function examDoc(examId) {
+      return get(/databases/$(database)/documents/exams/$(examId));
+    }
+
+    function examDeadline(examData, startedAt) {
+      let byDuration = startedAt + duration.value(examData.durationMin, 'm');
+      return byDuration < examData.endAt ? byDuration : examData.endAt;
+    }
+
+    function hasAnyHomeworkSubmission(homeworkId) {
+      return resource.data.get('submissionCount', 0) > 0
+        || exists(/databases/$(database)/documents/homeworks/$(homeworkId)/_meta/hasSubmissions);
+    }
+
+    function hasAnyExamSubmission(examId) {
+      return resource.data.get('submissionCount', 0) > 0
+        || exists(/databases/$(database)/documents/exams/$(examId)/_meta/hasSubmissions);
+    }
+
+    // -----------------------------------------------------------------------
+    // People
+    // -----------------------------------------------------------------------
+
+    match /staff/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+      allow create, update, delete: if isTeacher();
+    }
+
+    match /staffRequests/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+      allow create: if isSignedIn()
+        && request.auth.uid == uid
+        && !exists(/databases/$(database)/documents/staffRequests/$(uid))
+        && request.resource.data.keys().hasOnly(['name', 'email', 'status', 'createdAt'])
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time;
+      allow update: if isTeacher()
+        && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status == 'approved';
+      allow delete: if isTeacher();
+    }
+
+    match /users/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+      allow create: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'name', 'phone', 'email', 'deviceId', 'deviceSetAt',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.status == 'active'
+        && request.resource.data.get('deviceId', null) == null
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isActiveStudent()
+        && request.auth.uid == uid
+        && (
+          (
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['name', 'phone', 'updatedAt'])
+            && request.resource.data.updatedAt == request.time
+          )
+          || (
+            resource.data.get('deviceId', null) == null
+            && request.resource.data.get('deviceId', null) is string
+            && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['deviceId', 'deviceSetAt', 'updatedAt'])
+            && request.resource.data.deviceSetAt == request.time
+            && request.resource.data.updatedAt == request.time
+          )
+        );
+      allow update: if isStaff()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'deviceId', 'deviceSetAt', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isStaff();
+
+      match /unlocks/{lessonId} {
+        allow read: if isSignedIn() && (request.auth.uid == uid || isStaff());
+        allow create: if isActiveStudent()
+          && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['codeId', 'source', 'unlockedAt'])
+          && request.resource.data.source == 'code'
+          && request.resource.data.unlockedAt == request.time
+          && getAfter(
+            /databases/$(database)/documents/unlockCodes/$(request.resource.data.codeId)
+          ).data.usedBy == uid
+          && getAfter(
+            /databases/$(database)/documents/unlockCodes/$(request.resource.data.codeId)
+          ).data.targetId == lessonId;
+        allow create, delete: if isStaff();
+        allow update: if false;
+      }
+
+      match /progress/{lessonId} {
+        allow read: if isStaff()
+          || (request.auth.uid == uid && canAccessLesson(lessonId) && isUnlocked(lessonId));
+        allow create, update: if isActiveStudent()
+          && request.auth.uid == uid
+          && canAccessLesson(lessonId)
+          && isUnlocked(lessonId)
+          && request.resource.data.keys().hasOnly([
+            'lastPosition', 'watchedSeconds', 'completed', 'viewCount', 'updatedAt'
+          ])
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if isStaff();
+      }
+
+      match /deadlines/{homeworkId} {
+        allow read: if isStaff() || (isActiveStudent() && request.auth.uid == uid);
+        allow write: if isStaff();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Notifications & announcements
+    // -----------------------------------------------------------------------
+
+    match /notifications/{uid}/items/{notificationId} {
+      allow read: if isStaff() || (isActiveStudent() && request.auth.uid == uid);
+      allow update: if isActiveStudent()
+        && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read == true;
+      allow create, delete: if isStaff();
+    }
+
+    match /announcements/{announcementId} {
+      allow read: if isActive();
+      allow create, update, delete: if isStaff();
+    }
+
+    // -----------------------------------------------------------------------
+    // Content
+    // -----------------------------------------------------------------------
+
+    match /courses/{courseId} {
+      allow read: if isStaff() || (isActiveStudent() && resource.data.isPublished == true);
+      allow create, update: if isStaff();
+      allow delete: if isStaff() && resource.data.isPublished == false;
+    }
+
+    match /lessons/{lessonId} {
+      allow read: if isStaff()
+        || (
+          isActiveStudent()
+          && resource.data.isPublished == true
+          && isCoursePublished(resource.data.courseId)
+        );
+      allow create, update: if isStaff();
+      allow delete: if isStaff() && resource.data.isPublished == false;
+    }
+
+    match /lessonVideos/{lessonId} {
+      allow get: if isStaff()
+        || (
+          canAccessLesson(lessonId)
+          && isUnlocked(lessonId)
+          && resource.data.status == 'ready'
+        );
+      allow list: if isStaff();
+      allow create, update, delete: if isStaff();
+    }
+
+    // -----------------------------------------------------------------------
+    // Unlock codes & batches
+    // -----------------------------------------------------------------------
+
+    match /unlockCodes/{codeId} {
+      allow get: if isStaff()
+        || (
+          isActiveStudent()
+          && (resource.data.status == 'unused' || resource.data.usedBy == request.auth.uid)
+        );
+      allow list: if isStaff();
+      allow create: if isStaff();
+      allow update: if isActiveStudent()
+        && resource.data.status == 'unused'
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'usedBy', 'usedAt'])
+        && request.resource.data.status == 'used'
+        && request.resource.data.usedBy == request.auth.uid
+        && request.resource.data.usedAt == request.time;
+      allow update: if isStaff()
+        && resource.data.status == 'unused'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status == 'revoked';
+      allow delete: if false;
+    }
+
+    match /codeBatches/{batchId} {
+      allow read, create, update: if isStaff();
+      allow delete: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Question bank
+    // -----------------------------------------------------------------------
+
+    match /questions/{questionId} {
+      allow read, write: if isStaff();
+    }
+
+    // -----------------------------------------------------------------------
+    // Homework & submissions
+    // -----------------------------------------------------------------------
+
+    match /homeworks/{homeworkId} {
+      allow read: if isStaff()
+        || (
+          isActiveStudent()
+          && resource.data.status == 'published'
+          && canAccessLesson(resource.data.lessonId)
+        );
+      allow create: if isStaff();
+      allow update: if isStaff()
+        && !(
+          resource.data.status == 'published'
+          && request.resource.data.status == 'draft'
+          && hasAnyHomeworkSubmission(homeworkId)
+        );
+      allow delete: if isStaff() && !hasAnyHomeworkSubmission(homeworkId);
+
+      match /questions/{qId} {
+        allow read: if isStaff()
+          || (
+            isActiveStudent()
+            && homeworkDoc(homeworkId).data.status == 'published'
+            && canAccessLesson(homeworkDoc(homeworkId).data.lessonId)
+          );
+        allow create: if isStaff()
+          && homeworkDoc(homeworkId).data.status == 'draft'
+          && (
+            homeworkDoc(homeworkId).data.kind == 'revision'
+            || !('answer' in request.resource.data)
+          );
+        allow update, delete: if isStaff()
+          && homeworkDoc(homeworkId).data.status == 'draft';
+      }
+
+      match /_meta/{metaId} {
+        allow read, write: if isStaff();
+      }
+    }
+
+    match /homeworkKeys/{homeworkId} {
+      allow get: if isStaff()
+        || (
+          isActiveStudent()
+          && exists(
+            /databases/$(database)/documents/homeworkSubmissions/$(homeworkId + '_' + request.auth.uid)
+          )
+        );
+      allow list: if isStaff();
+      allow write: if isStaff();
+    }
+
+    match /homeworkSubmissions/{submissionId} {
+      allow get: if isStaff()
+        || (isActiveStudent() && resource.data.studentId == request.auth.uid);
+      allow list: if isStaff()
+        || (isActiveStudent() && resource.data.studentId == request.auth.uid);
+
+      allow create: if isActiveStudent()
+        && submissionId == request.resource.data.homeworkId + '_' + request.auth.uid
+        && request.resource.data.studentId == request.auth.uid
+        && homeworkDoc(request.resource.data.homeworkId).data.status == 'published'
+        && homeworkDoc(request.resource.data.homeworkId).data.kind == 'homework'
+        && canAccessLesson(homeworkDoc(request.resource.data.homeworkId).data.lessonId)
+        && request.time <= effectiveHomeworkDueAt(
+          request.resource.data.homeworkId, request.auth.uid
+        )
+        && request.resource.data.status in ['submitted', 'needsReview']
+        && request.resource.data.submittedAt == request.time
+        && request.resource.data.reviews == {}
+        && request.resource.data.get('manualScore', null) == null
+        && request.resource.data.get('finalScore', null) == null
+        && request.resource.data.scoreVerified == false
+        && request.resource.data.get('gradedAt', null) == null
+        && request.resource.data.get('gradedBy', null) == null;
+
+      allow update: if isActiveStudent()
+        && resource.data.studentId == request.auth.uid
+        && submissionId == resource.data.homeworkId + '_' + request.auth.uid
+        && homeworkDoc(resource.data.homeworkId).data.status == 'published'
+        && canAccessLesson(homeworkDoc(resource.data.homeworkId).data.lessonId)
+        && request.time <= effectiveHomeworkDueAt(resource.data.homeworkId, request.auth.uid)
+        && request.resource.data.studentId == resource.data.studentId
+        && request.resource.data.homeworkId == resource.data.homeworkId
+        && request.resource.data.status in ['submitted', 'needsReview']
+        && request.resource.data.submittedAt == request.time
+        && request.resource.data.reviews == {}
+        && request.resource.data.get('manualScore', null) == null
+        && request.resource.data.get('finalScore', null) == null
+        && request.resource.data.scoreVerified == false
+        && request.resource.data.get('gradedAt', null) == null
+        && request.resource.data.get('gradedBy', null) == null;
+
+      allow update: if isStaff()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'reviews', 'autoScore', 'manualScore', 'finalScore',
+          'scoreVerified', 'status', 'gradedAt', 'gradedBy'
+        ]);
+
+      allow delete: if isStaff();
+    }
+
+    // -----------------------------------------------------------------------
+    // Exams & submissions
+    // -----------------------------------------------------------------------
+
+    match /exams/{examId} {
+      allow read: if isStaff()
+        || (isActiveStudent() && resource.data.status in ['published', 'graded']);
+      allow create: if isStaff();
+      allow update: if isStaff()
+        && !(
+          resource.data.status != 'draft'
+          && request.resource.data.status == 'draft'
+          && hasAnyExamSubmission(examId)
+        );
+      allow delete: if isStaff() && !hasAnyExamSubmission(examId);
+
+      match /questions/{qId} {
+        allow read: if isStaff()
+          || (
+            isActiveStudent()
+            && exists(
+              /databases/$(database)/documents/examSubmissions/$(examId + '_' + request.auth.uid)
+            )
+            && (
+              examDoc(examId).data.status == 'graded'
+              || (
+                get(
+                  /databases/$(database)/documents/examSubmissions/$(examId + '_' + request.auth.uid)
+                ).data.status == 'inProgress'
+                && request.time <= examDeadline(
+                  examDoc(examId).data,
+                  get(
+                    /databases/$(database)/documents/examSubmissions/$(examId + '_' + request.auth.uid)
+                  ).data.startedAt
+                )
+              )
+            )
+          );
+        allow create: if isStaff()
+          && examDoc(examId).data.status == 'draft'
+          && !('answer' in request.resource.data)
+          && !('explanation' in request.resource.data);
+        allow update, delete: if isStaff()
+          && examDoc(examId).data.status == 'draft';
+      }
+
+      match /_meta/{metaId} {
+        allow read, write: if isStaff();
+      }
+    }
+
+    match /examKeys/{examId} {
+      allow read, write: if isStaff();
+    }
+
+    match /examSubmissions/{submissionId} {
+      allow get: if isStaff()
+        || (isActiveStudent() && resource.data.studentId == request.auth.uid);
+      allow list: if isStaff()
+        || (isActiveStudent() && resource.data.studentId == request.auth.uid);
+
+      allow create: if isActiveStudent()
+        && submissionId == request.resource.data.examId + '_' + request.auth.uid
+        && request.resource.data.keys().hasOnly([
+          'studentId', 'examId', 'startedAt', 'status', 'answers', 'reviews'
+        ])
+        && request.resource.data.studentId == request.auth.uid
+        && request.resource.data.startedAt == request.time
+        && request.resource.data.status == 'inProgress'
+        && request.resource.data.answers == {}
+        && request.resource.data.reviews == {}
+        && examDoc(request.resource.data.examId).data.status == 'published'
+        && request.time >= examDoc(request.resource.data.examId).data.startAt
+        && request.time < examDoc(request.resource.data.examId).data.endAt;
+
+      allow update: if isActiveStudent()
+        && resource.data.studentId == request.auth.uid
+        && resource.data.status == 'inProgress'
+        && request.time <= examDeadline(
+          examDoc(resource.data.examId).data,
+          resource.data.startedAt
+        ) + duration.value(5, 's')
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['answers', 'status', 'submittedAt'])
+        && request.resource.data.status in ['inProgress', 'submitted']
+        && (
+          request.resource.data.status == 'inProgress'
+          || request.resource.data.submittedAt == request.time
+        );
+
+      allow update: if isStaff()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'autoScore', 'manualScore', 'finalScore', 'reviews',
+          'status', 'gradedAt', 'gradedBy'
+        ]);
+
+      allow delete: if isStaff();
+    }
+
+    // -----------------------------------------------------------------------
+    // Audit logs
+    // -----------------------------------------------------------------------
+
+    match /auditLogs/{logId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+        && request.resource.data.actorId == request.auth.uid
+        && request.resource.data.at == request.time;
+      allow update, delete: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Default deny
+    // -----------------------------------------------------------------------
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+
