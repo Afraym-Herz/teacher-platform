@@ -14,6 +14,7 @@ class UnlockService {
     CodeLogic? codeLogic,
     CsvExportService? csvService,
     required this._logAudit,
+    this.onUnlockGranted,
   })  : _codeLogic = codeLogic ?? CodeLogic(),
         _csvService = csvService ?? const CsvExportService();
 
@@ -21,6 +22,7 @@ class UnlockService {
   final CodeLogic _codeLogic;
   final CsvExportService _csvService;
   final Future<void> Function(String, String, String, Map<String, dynamic>) _logAudit;
+  final Future<void> Function(String studentUid, String lessonId)? onUnlockGranted;
 
   /// Generates single-lesson codes, storing SHA-256 hashes only.
   FutureResult<GeneratedCodeBatch> generateCodes({
@@ -115,7 +117,10 @@ class UnlockService {
     );
     await res.fold(
       (_) async {},
-      (_) => _logAudit('grantUnlock', 'unlock', '${studentUid}_$lessonId', {}),
+      (_) async {
+        await _logAudit('grantUnlock', 'unlock', '${studentUid}_$lessonId', {});
+        await onUnlockGranted?.call(studentUid, lessonId);
+      },
     );
     return res;
   }
@@ -136,6 +141,12 @@ class UnlockService {
   }
 
   FutureResult<List<CodeBatch>> getBatches() => _repository.getBatches();
+
+  FutureResult<List<UnlockCode>> getCodesForBatch({
+    required String batchId,
+    UnlockCodeStatus? status,
+  }) =>
+      _repository.getCodesForBatch(batchId: batchId, status: status);
 
   FutureResult<bool> isLessonUnlocked({
     required String uid,

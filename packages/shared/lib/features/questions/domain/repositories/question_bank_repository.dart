@@ -11,6 +11,7 @@ abstract interface class QuestionBankRepository {
     String? tag,
     String? startAfterId,
   });
+  FutureResult<BankQuestion?> getQuestion(String questionId);
   FutureResult<BankQuestion> saveQuestion(BankQuestion question);
   FutureResult<int> importQuestionsBatch(List<BankQuestion> questions);
   FutureResult<Unit> deleteQuestion(String questionId);
@@ -19,5 +20,6 @@ abstract interface class QuestionBankRepository {
     required String fileName,
     required Uint8List bytes,
   });
+  FutureResult<String> getImageUrl(String storagePath);
 }
 

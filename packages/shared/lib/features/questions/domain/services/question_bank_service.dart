@@ -9,13 +9,20 @@ import '../repositories/question_bank_repository.dart';
 
 /// Business service for question bank CRUD, paged search, and CSV import.
 class QuestionBankService {
-  const QuestionBankService({
+  QuestionBankService({
     required this._repository,
     this._importLogic = const QuestionImportLogic(),
+    this.logAudit,
   });
 
   final QuestionBankRepository _repository;
   final QuestionImportLogic _importLogic;
+  final Future<void> Function(
+    String action,
+    String targetType,
+    String targetId,
+    Map<String, dynamic> details,
+  )? logAudit;
 
   FutureResult<PaginationState<BankQuestion>> getQuestions({
     String? tag,
@@ -27,11 +34,26 @@ class QuestionBankService {
         startAfterId: startAfterId,
       );
 
-  FutureResult<BankQuestion> saveQuestion(BankQuestion question) =>
-      _repository.saveQuestion(question);
+  FutureResult<BankQuestion?> getQuestion(String questionId) =>
+      _repository.getQuestion(questionId);
 
-  FutureResult<Unit> deleteQuestion(String questionId) =>
-      _repository.deleteQuestion(questionId);
+  FutureResult<BankQuestion> saveQuestion(BankQuestion question) async {
+    final res = await _repository.saveQuestion(question);
+    await res.fold(
+      (_) async {},
+      (saved) => logAudit?.call('saveQuestion', 'question', saved.id, {}),
+    );
+    return res;
+  }
+
+  FutureResult<Unit> deleteQuestion(String questionId) async {
+    final res = await _repository.deleteQuestion(questionId);
+    await res.fold(
+      (_) async {},
+      (_) => logAudit?.call('deleteQuestion', 'question', questionId, {}),
+    );
+    return res;
+  }
 
   QuestionImportReport validateCsvImport(
     String rawCsv, {
@@ -39,8 +61,16 @@ class QuestionBankService {
   }) =>
       _importLogic.parseAndValidate(rawCsv, createdByUid: createdByUid);
 
-  FutureResult<int> importValidatedQuestions(List<BankQuestion> questions) =>
-      _repository.importQuestionsBatch(questions);
+  FutureResult<int> importValidatedQuestions(List<BankQuestion> questions) async {
+    final res = await _repository.importQuestionsBatch(questions);
+    await res.fold(
+      (_) async {},
+      (count) => logAudit?.call('importQuestions', 'question', 'batch', {
+        'count': count,
+      }),
+    );
+    return res;
+  }
 
   String buildTemplateCsv() => _importLogic.buildTemplateCsv();
 
@@ -54,5 +84,7 @@ class QuestionBankService {
         fileName: fileName,
         bytes: bytes,
       );
-}
 
+  FutureResult<String> getImageUrl(String storagePath) =>
+      _repository.getImageUrl(storagePath);
+}
