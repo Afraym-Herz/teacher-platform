@@ -7,11 +7,15 @@ class StudentHomeData {
     required this.continueWatching,
     required this.upcomingExams,
     required this.pendingHomework,
+    this.lessonsById = const {},
   });
 
   final List<WatchProgress> continueWatching;
   final List<Exam> upcomingExams;
   final List<Homework> pendingHomework;
+  final Map<String, Lesson> lessonsById;
+
+  Lesson? lessonFor(String id) => lessonsById[id];
 }
 
 final studentHomeProvider = FutureProvider<StudentHomeData>((ref) async {
@@ -21,6 +25,7 @@ final studentHomeProvider = FutureProvider<StudentHomeData>((ref) async {
       continueWatching: [],
       upcomingExams: [],
       pendingHomework: [],
+      lessonsById: {},
     );
   }
   final courseSvc = ref.read(courseServiceProvider);
@@ -47,9 +52,21 @@ final studentHomeProvider = FutureProvider<StudentHomeData>((ref) async {
       .where((e) => ExamLogic.windowState(exam: e, now: now) != ExamWindowState.closed)
       .toList();
 
+  final continueWatching = cwRes.getOrElse(() => const []);
+  final lessonMap = <String, Lesson>{};
+  if (continueWatching.isNotEmpty) {
+    final lessonRes = await courseSvc.getLessonsByIds(
+      continueWatching.map((p) => p.lessonId).toList(),
+    );
+    for (final lesson in lessonRes.getOrElse(() => const [])) {
+      lessonMap[lesson.id] = lesson;
+    }
+  }
+
   return StudentHomeData(
-    continueWatching: cwRes.getOrElse(() => const []),
+    continueWatching: continueWatching,
     upcomingExams: exams,
     pendingHomework: hwRes.getOrElse(() => const []),
+    lessonsById: lessonMap,
   );
 });
