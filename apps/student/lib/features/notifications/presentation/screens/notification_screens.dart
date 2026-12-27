@@ -1,14 +1,2 @@
-import 'package:flutter/material.dart';
-
-class NotificationsScreen extends StatelessWidget {
-  const NotificationsScreen({super.key});
-  @override
-  Widget build(BuildContext context) => const Scaffold(body: SizedBox.shrink());
-}
-
-class AnnouncementsScreen extends StatelessWidget {
-  const AnnouncementsScreen({super.key});
-  @override
-  Widget build(BuildContext context) => const Scaffold(body: SizedBox.shrink());
-}
-
+export 'announcements_screen.dart';
+export 'notifications_screen.dart';

@@ -28,3 +28,6 @@ final studentSettingsProvider =
     AsyncNotifierProvider<StudentSettingsNotifier, void>(
   StudentSettingsNotifier.new,
 );
+
+/// Visibility toggle for the change-password fields on the student app.
+final studentPasswordChangeVisibleProvider = StateProvider<bool>((_) => false);
