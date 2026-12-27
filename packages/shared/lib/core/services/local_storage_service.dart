@@ -10,6 +10,7 @@ class LocalStorageService {
   static const String keyHomeworkDraftPrefix = 'homework_draft_';
   static const String keyLocale = 'app_locale';
   static const String keyThemeMode = 'app_theme_mode';
+  static const String keyBunnyLibraryId = 'bunny_library_id';
 
   Box<String>? _box;
 
