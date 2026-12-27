@@ -23,10 +23,32 @@ class StudentNotificationsNotifier
   Future<void> markRead(String notificationId) async {
     final uid = ref.read(authServiceProvider).currentSession?.uid;
     if (uid == null) return;
-    await ref.read(notificationServiceProvider).markNotificationRead(
+    final res = await ref.read(notificationServiceProvider).markNotificationRead(
           uid: uid,
           notificationId: notificationId,
         );
+    res.fold((_) {}, (_) {
+      final current = state.valueOrNull;
+      if (current == null) return;
+      state = AsyncData(
+        current.copyWith(
+          items: [
+            for (final n in current.items)
+              n.id == notificationId
+                  ? AppNotification(
+                      id: n.id,
+                      title: n.title,
+                      body: n.body,
+                      type: n.type,
+                      read: true,
+                      createdAt: n.createdAt,
+                      refId: n.refId,
+                    )
+                  : n,
+          ],
+        ),
+      );
+    });
   }
 
   Future<PaginationState<AppNotification>> _fetch({
