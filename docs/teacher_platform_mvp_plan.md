@@ -141,13 +141,21 @@ match /users/{uid}/unlocks/{lessonId} {
 Exam document: `startAt`, `endAt`, `durationMin`, `status`.
 
 - **Start:** the student creates `examSubmissions/{examId}_{uid}` while online. The document ID itself guarantees one attempt. Rules require `answers == {}`, `startedAt == request.time`, exam published, and `startAt <= request.time < endAt`. The student never writes a deadline.
-- **Deadline is derived, not stored.** The effective deadline is `min(startedAt + durationMin, endAt)`, or `extendedDeadlineAt` when staff has set one. Rules compute it on every write from the server-acked `startedAt`; the app computes its countdown the same way.
+- **Deadline is derived, not stored.** The effective deadline is `min(startedAt + durationMin, endAt)`. Exams cannot be extended: there is no per-student exam deadline and no extension field. Rules compute the deadline on every write from the server-acked `startedAt`; the app computes its countdown the same way.
 - **Questions:** `exams/{id}/questions/*` (no answers) are readable only if the student's own submission exists and either it is `inProgress` and `request.time <= deadline`, or the exam is `graded` (review after results are out). When `shuffle` is on, the app shuffles the question order per student when displaying them; answers are stored by question id and option id, so the order does not affect grading.
 - **Answers:** updates allowed only while `inProgress` and `request.time <= deadline + 5s`, and only the fields `answers`, `status`, `submittedAt`. Status may only go `inProgress -> submitted`; after `submitted` the submission is read-only for the student. Students cannot delete a submission.
 - **Countdown:** the app computes a server offset from the acknowledged `startedAt` and counts down to the derived deadline.
-- **Auto-submit — time up, app switch, app killed:** the client submits at zero. When the app leaves the foreground (switch to another app, home button, screen off, background pause) it submits at once with the answers entered so far. **If the app is killed** (swiped away, crash, battery): the app keeps a small local "exam in progress" marker while a student is in an exam; on the next launch, if the submission is still `inProgress` and the deadline has not passed, the app submits it immediately with the answers saved on the server, before showing anything else — the student cannot continue. If the student never reopens the app, the submission stays `inProgress` and grading treats it as submitted at the deadline; saved answers count. All of this is client-enforced (a modified app or cleared app data could bypass the marker), but for a normal student the exam ends the moment they leave or reopen. There is no server-side auto-submit job.
+- **Auto-submit — time up, app switch, app killed:** the client submits at zero. When the app leaves the foreground (switch to another app, home button, screen off, background pause), the exam screen runs these steps, in order:
+  1. Stop accepting new answers (inputs are locked).
+  2. Cancel the pending debounce timer.
+  3. Immediately flush the latest answers to Firestore.
+  4. Wait for the write acknowledgment.
+  5. Submit the exam (`status` `inProgress -> submitted`, `submittedAt`).
+  6. Display the confirmed submission state ("Exam submitted").
+  The same sequence runs when the student taps Submit and when the timer reaches zero. If step 3/4 fails because the connection dropped, nothing is submitted: the app shows "Not submitted — no internet" on return, keeps the answers on screen and retries while the deadline allows (answers count only if the server receives them before the deadline).
+  **If the app is killed** (swiped away, crash, battery): the app keeps a small local "exam in progress" marker while a student is in an exam; on the next launch, if the submission is still `inProgress` and the deadline has not passed, the app runs the same sequence with the answers saved on the server, before showing anything else — the student cannot continue. If the student never reopens the app, the submission stays `inProgress` and grading treats it as submitted at the deadline; saved answers count. All of this is client-enforced (a modified app or cleared app data could bypass the marker), but for a normal student the exam ends the moment they leave or reopen. There is no server-side auto-submit job.
 - **Answer keys:** `examKeys/{examId}` is staff-only (teacher and assistant).
-- **Grading and results:** once the exam window has closed, staff open the exam and tap **Grade exam**. The tool loads `examKeys` and all submissions, treats expired `inProgress` as submitted, auto-grades MCQ/TF with `GradingService`, writes `autoScore` and a provisional `finalScore`, and sets the exam `status = graded`, `gradedAt`, `gradedBy`. Submissions with no open questions become `graded`; submissions with open questions become `needsReview`. **Students see their objective results immediately when the exam becomes `graded`**, with the open questions marked "Pending review". There is no separate results-release step, and open answers do not have to be reviewed first. Open answers are then graded from the Review queue: the submission becomes `graded`, `manualScore` and `finalScore` are updated, and a notification is created. Until **Grade exam** is tapped, the student sees only their own answers.
+- **Grading and results:** once the exam window has closed, staff open the exam and tap **Grade exam**. The tool loads `examKeys` and all submissions, treats expired `inProgress` as submitted, auto-grades MCQ/TF with `GradingService`, writes `autoScore` and a provisional `finalScore`, and sets the exam `status = graded`, `gradedAt`, `gradedBy`. Submissions with no open questions become `graded`; submissions with open questions become `needsReview`. **Students see their objective results immediately when the exam becomes `graded`**, with the open questions marked "Pending review". There is no separate results-release step, and open answers do not have to be reviewed first. Open answers are then reviewed from the Review queue: each open question gets a score from 0 to the question's points and an optional comment, saved per question in `reviews.{qId}`, so staff can stop and resume later. When every open question is reviewed, **Finish review** computes `manualScore` (the sum of the review scores) and `finalScore = autoScore + manualScore`, sets the submission `graded` with `gradedAt`/`gradedBy`, and creates a notification. Until **Grade exam** is tapped, the student sees only their own answers.
 - **Grading in chunks (up to 1,000 students):** one Firestore batch holds at most 500 writes. **Grade exam** therefore processes submissions in chunks of about 400: each chunk writes the scores and commits with retries; the exam is set to `graded` only in the final write, so students never see a half-graded exam. Scores are recomputed from the saved answers, so an interrupted or failed run is safe to repeat — it skips submissions already written and shows "Grading n/N". The same chunking applies to every staff fan-out (notifications for the whole class, code batches, imports).
 
 ### 3.5 Grading
@@ -155,17 +163,20 @@ Exam document: `startAt`, `endAt`, `durationMin`, `status`.
 | Item | Who grades | How |
 |---|---|---|
 | Homework MCQ/TF | Student app, instantly on submit | Score is shown immediately. The client reads `homeworkKeys/{id}` because the rule allows it once the student's own submission exists. Unlimited attempts before the due date; each submit replaces the previous attempt |
-| Homework open | Teacher/assistant | Review queue. The result updates to complete as soon as the review is done, and a notification is created |
+| Homework open | Teacher/assistant | Review queue. Each open question is reviewed on its own (score 0..points + optional comment), saved per question; when all are reviewed, **Finish review** computes the final score and sends a notification |
 | Revision | Student app | Unlimited, ungraded, nothing stored. The question documents include the answer and explanation on purpose. After each answer: if correct, show "Correct"; if wrong, show the student's answer marked wrong next to the correct answer and the explanation |
 | Exam MCQ/TF | Staff, **Grade exam** (only after the exam window closes) | Loads keys and submissions, computes with the pure-Dart `GradingService`, writes the objective score in chunks, sets the exam `graded` in the final write. Results are visible immediately |
-| Exam open | Staff | Review queue **after** Grade exam. Until then the student sees "Pending review"; finishing the review updates the final score and sends a notification |
+| Exam open | Staff | Review queue **after** Grade exam. Until then the student sees "Pending review"; each open question is reviewed on its own and **Finish review** computes the final score and sends a notification |
 
 - **Homework MCQ/TF result is immediate. Homework final result appears as soon as open answers are reviewed.**
 - **Homework can be tried again:** unlimited attempts before `dueAt`; the latest attempt replaces the previous one (same document — score and pending review reset, the previous manual grade is cleared).
 - **Exams are one attempt.**
+- **Custom points:** every question (homework and exam) carries its own `points` (copied from the question bank and editable in the builder). `totalPoints` is the sum of the question points. An MCQ/TF earns the question's points when correct; an open question earns the score staff give, from 0 up to the question's points. There is no equal-weight scoring policy.
+- **Open-answer review (per question, resumable):** each open question has its own entry in `reviews.{qId} = { score, comment?, reviewedAt, reviewedBy }`. Presence of the entry means that question is reviewed; an open question without an entry is still pending. Saving one question's review is one small write, so staff can close the app, lose connection or switch submissions and continue later: the Review queue shows `n / total` reviewed and reopens on the next unreviewed question. `manualScore` is the sum of all review scores and `finalScore = autoScore + manualScore`.
+- **Finish review (final score):** enabled only when every open question has a review. It recomputes `manualScore` and `finalScore` from the saved reviews, sets the submission `graded` with `gradedAt`/`gradedBy`, and creates the notification. Running it again recalculates the same values. While a submission is `needsReview`, the student's app shows the objective part and "Pending review" for open answers; per-question scores and comments appear once it is `graded` (the student can technically read their own submission document holding partial reviews; the app does not display them before `graded`).
 - When `showAnswers` is true, the homework result lists the correct answers after a submit.
 - **Exam results: the objective part appears as soon as staff tap Grade exam; open-answer parts complete after review.**
-- Homework scores computed on the client are unofficial until verified: the teacher dashboard has a **Recalculate** action that recomputes objective scores from saved answers, preserves manual open-question scores, and sets `scoreVerified = true` (the result then shows a "Verified" badge).
+- Homework scores computed on the client are unofficial until verified: the teacher dashboard has a **Recalculate** action that recomputes objective scores from saved answers, keeps the saved per-question `reviews`, recalculates `manualScore` (sum of reviews) and `finalScore`, and sets `scoreVerified = true` (the result then shows a "Verified" badge).
 
 ### 3.6 Video upload and playback
 
@@ -230,7 +241,7 @@ Because grading, completion and deadlines are pure-Dart services, each fix is "c
 
 ## 5. Data Model (Firestore)
 
-Deadlines (`deadlineAt`) are never stored by students; rules and app derive them from `startedAt + durationMin`, capped by `endAt`, or from `extendedDeadlineAt`.
+Exam deadlines (`deadlineAt`) are never stored by students; rules and the app derive them from `startedAt + durationMin`, capped by `endAt`. Exams cannot be extended (homework per-student extensions live in `users/{uid}/deadlines`).
 
 ### People
 
@@ -295,7 +306,7 @@ notifications/{uid}/items/{id}     title, body,
 questions/{id}                     type (mcq|truefalse|open), text, imagePath?, options[] { id, text },
                                    answer, explanation, points, tags[], createdAt, createdBy, updatedAt
 homeworks/{id}                     lessonId, title, kind (homework|revision), dueAt,
-                                   scoringPolicy (equal), showAnswers, totalPoints,
+                                   showAnswers, totalPoints (sum of question points),
                                    status (draft|published), createdAt, updatedAt, createdBy, publishedAt
 homeworks/{id}/questions/{qId}     order, type, text, imagePath?, options[] { id, text }, points
                                    + revision only: answer, explanation
@@ -304,15 +315,17 @@ homeworkSubmissions/{homeworkId_uid}
                                    studentId, homeworkId, status (submitted|needsReview|graded),
                                    answers { qId: optionId|bool|text },
                                    autoScore, manualScore, finalScore, scoreVerified,
-                                   submittedAt, gradedAt?, gradedBy?,
-                                   reviewComments { qId: comment }?
+                                   reviews { qId: { score, comment?, reviewedAt, reviewedBy } },
+                                   submittedAt, gradedAt?, gradedBy?
 ```
 
 - Answers are always stored by **option id or boolean or text**, never by option index.
 - Graded homework question docs never contain `answer`/`explanation`. Revision ones do.
 - The deterministic submission ID gives exactly one document per homework and student: a resubmission overwrites it instead of creating a duplicate. Drafts live on the device, not in Firestore.
-- **Unlimited attempts:** a homework can be submitted any number of times before `dueAt`. A new submit overwrites `answers`, recomputes `autoScore`, resets `status` (to `submitted` or `needsReview`) and clears `manualScore`, `finalScore`, `reviewComments`, `gradedAt`, `gradedBy`. The latest attempt counts.
-- `showAnswers`: when true, the result screen lists the correct answers after a submit. `scoringPolicy` is equal points per question. `scoreVerified` is set to true by staff **Recalculate**.
+- **Unlimited attempts:** a homework can be submitted any number of times before `dueAt`. A new submit overwrites `answers`, recomputes `autoScore`, resets `status` (to `submitted` or `needsReview`) and clears `reviews` (back to `{}`), `manualScore`, `finalScore`, `scoreVerified`, `gradedAt`, `gradedBy`. The latest attempt counts.
+- `showAnswers`: when true, the result screen lists the correct answers after a submit. `scoreVerified` is set to true by staff **Recalculate**.
+- **Custom points (homework and exams):** each question document carries its own `points` (copied from the bank when added; staff can edit it in the builder). `totalPoints` is the sum of the question points. `publishHomework`/`publishExam` copy the points with the question. There is no `scoringPolicy` field.
+- **Open-answer reviews:** `reviews` holds one entry per reviewed open question — `score` (0 up to the question's points), optional `comment`, `reviewedAt`, `reviewedBy`. A question without an entry is still pending. `manualScore` is the sum of review scores; `finalScore = autoScore + manualScore`; both are written by **Finish review** (or Recalculate).
 
 ### Exams
 
@@ -323,15 +336,15 @@ exams/{id}                         title, desc?, startAt, endAt, durationMin, sh
 exams/{id}/questions/{qId}         order, type, text, imagePath?, options[] { id, text }, points
                                    (never an answer)
 examKeys/{examId}                  answers { qId: answer }
-examSubmissions/{examId_uid}       studentId, examId, startedAt (server), extendedDeadlineAt? (staff),
+examSubmissions/{examId_uid}       studentId, examId, startedAt (server),
                                    status (inProgress|submitted|needsReview|graded),
                                    answers { qId: optionId|bool|text },
                                    autoScore, manualScore, finalScore,
-                                   submittedAt?, gradedAt?, gradedBy?,
-                                   reviewComments { qId: comment }?
+                                   reviews { qId: { score, comment?, reviewedAt, reviewedBy } },
+                                   submittedAt?, gradedAt?, gradedBy?
 ```
 
-Every active student sees and may start a published exam. Exam window state (`upcoming | open | closed`) is computed from `startAt`/`endAt`; it is never stored. `shuffle`: when true, the app shuffles question order per student at display time; options keep their order and answers stay keyed by question id and option id, so grading is unaffected. There is no background counter; switching apps/backgrounding auto-submits the exam, and after a kill the next launch submits it immediately (or it is graded at the deadline if never reopened).
+Every active student sees and may start a published exam. Exam window state (`upcoming | open | closed`) is computed from `startAt`/`endAt`; it is never stored. `shuffle`: when true, the app shuffles question order per student at display time; options keep their order and answers stay keyed by question id and option id, so grading is unaffected. There is no background counter; switching apps/backgrounding auto-submits the exam (lock input → cancel debounce → flush answers → wait for acknowledgment → submit → confirmed state), and after a kill the next launch submits it immediately (or it is graded at the deadline if never reopened). Exam questions use custom points (`exams/{id}/questions.points`, `totalPoints` = sum), and exam open answers use the same `reviews` map and **Finish review** step as homework.
 
 ### Operations
 
@@ -356,10 +369,13 @@ auditLogs/{id}                     actorId, actorRole, action, targetType, targe
 |---|---|---|
 | My Courses | `courses` where `isPublished == true`, order by `order` | `courses(isPublished, order)` |
 | Course | `lessons` where `courseId == id`, `isPublished == true`, order by `order` | `lessons(courseId, isPublished, order)` |
-| Home / Exams list | `exams` where `status == published`, order by `startAt` | `exams(status, startAt)` |
+| Home · Continue watching | `users/{uid}/progress` where `completed == false`, order by `updatedAt desc`, limit 5 | `users/{uid}/progress(completed, updatedAt desc)` |
+| Home · Upcoming exams / Exams list | `exams` where `status == published`, order by `startAt` (limit 10 on Home; window computed client-side) | `exams(status, startAt)` |
+| Home · Pending homework | see "Home and My Videos query strategy" below | `homeworks(lessonId, status)`, `homeworkSubmissions(studentId, submittedAt desc)` |
 | Homework list | `homeworks` where `lessonId == id`, `status == published` | `homeworks(lessonId, status)` |
 | Homework history and grades | `homeworkSubmissions` where `studentId == uid`, order by `submittedAt desc` | `homeworkSubmissions(studentId, submittedAt desc)` |
 | Exam history and grades | `examSubmissions` where `studentId == uid`, order by `startedAt desc` | `examSubmissions(studentId, startedAt desc)` |
+| My Videos | `users/{uid}/unlocks` order by `unlockedAt desc`, limit 20; then lessons by ID + own progress | `users/{uid}/unlocks(unlockedAt desc)` (automatic) |
 | Announcements | `announcements` order by `createdAt desc` | single-field (automatic) |
 | Notifications | `notifications/{uid}/items` order by `createdAt desc` | single-field (automatic) |
 
@@ -377,6 +393,13 @@ auditLogs/{id}                     actorId, actorRole, action, targetType, targe
 | Question bank | `questions` order by `createdAt desc` (search/tag filter: `tags` array-contains) | single-field; `questions(tags array-contains, createdAt desc)` |
 
 **Pagination:** every list is paged — students 50 per page, submissions 100 per page, notifications 30 per page, question bank 50 per page, audit log 50 per page. The student lists (courses, lessons, exams, announcements) stay unpaged: a student's own set is small (a few dozen).
+
+**Home and My Videos — query strategy (Firestore has no server-side joins):** each screen runs a few small indexed queries and joins by document ID in the app. The app caches the course/lesson catalog per session.
+
+- **Continue watching:** `users/{uid}/progress` where `completed == false`, order by `updatedAt desc`, limit 5. For those `lessonId`s read lesson and course metadata (from the cached catalog or by ID) and drop any lesson whose course or lesson is no longer published. Shows `lastPosition` and opens the lesson at that position.
+- **Upcoming exams:** one query `exams` where `status == published`, order by `startAt`, limit 10. Window state (`upcoming | open | closed`) is computed from `startAt`/`endAt` against server time; the card shows the next upcoming exams and any exam that is open now.
+- **Pending homework:** (1) from the cached catalog collect published lesson IDs; (2) `homeworks` where `lessonId in <chunk of 10>` and `status == published`, skipping `kind == revision`; (3) one query `homeworkSubmissions` where `studentId == uid` and match by `homeworkId` in memory; (4) read `users/{uid}/deadlines` for per-student due dates. **Pending** = the effective due date (`deadlines/{homeworkId}.dueAt` if present, else `homeworks.dueAt`) is still in the future **and** no submission document exists. Show at most 5, soonest due first. Submitted homework lives in Homework history.
+- **My Videos:** (1) `users/{uid}/unlocks` order by `unlockedAt desc`, limit 20 (paged); (2) read lesson metadata by ID in chunks (`where documentId() in [...]`, chunks of 10) — rules only return lessons that are still published in a published course, so hidden ones drop out; (3) read the student's `progress` documents for those lesson IDs and join by `lessonId` for the progress bar; `prerequisiteLessonId` labels come from the same lesson metadata.
 
 ---
 
@@ -417,11 +440,11 @@ Teachers and assistants share one set of operational permissions, so the matrix 
 | `questions` (bank) | none | read all; write |
 | `homeworks` + `.../questions` | read if published and lesson accessible; no `answer` on homework questions | read all; write; question docs immutable after publish; unpublish back to draft or delete only while no submission exists |
 | `homeworkKeys` | get only if own submission for that homework exists | read all; write |
-| `homeworkSubmissions` | read own; create or update own before `dueAt` (deterministic ID, published, lesson accessible, due check incl. own extension; fields `answers`, `autoScore`, `status`, `submittedAt`; a resubmission must clear `manualScore`, `finalScore`, `reviewComments`, `gradedAt`, `gradedBy`); no delete | read all; update grading fields (`manualScore`, `finalScore`, `scoreVerified`, `reviewComments`, `status`, `gradedAt`, `gradedBy`); delete (resetAttempt) |
+| `homeworkSubmissions` | read own; create or update own before `dueAt` (deterministic ID, published, lesson accessible, due check incl. own extension; fields `answers`, `autoScore`, `status`, `submittedAt`; a resubmission must clear `reviews` to `{}`, `manualScore`, `finalScore`, `scoreVerified`, `gradedAt`, `gradedBy`); no delete | read all; update grading fields (`reviews`, `manualScore`, `finalScore`, `scoreVerified`, `status`, `gradedAt`, `gradedBy`); delete (resetAttempt) |
 | `exams` | read if published | read all; write; unpublish back to draft or delete only while no submission exists |
 | `exams/{id}/questions` | read only if own submission exists and (`inProgress && now <= deadline`, or exam `graded`) | read all; write; immutable after publish |
 | `examKeys` | none | read; write |
-| `examSubmissions` | read own; create own rule-checked (ID, empty answers, `startedAt == request.time`, published, window open); update own only while `inProgress`, `now <= deadline + 5s`, fields `answers`, `status`, `submittedAt`, only `inProgress -> submitted`; no delete | read all; grading fields (`autoScore`, `manualScore`, `finalScore`, `status`, `reviewComments`, `gradedAt`, `gradedBy`); `extendedDeadlineAt`; delete (resetAttempt) |
+| `examSubmissions` | read own; create own rule-checked (ID, empty answers, `startedAt == request.time`, published, window open); update own only while `inProgress`, `now <= deadline + 5s`, fields `answers`, `status`, `submittedAt`, only `inProgress -> submitted`; no delete | read all; grading fields (`autoScore`, `manualScore`, `finalScore`, `reviews`, `status`, `gradedAt`, `gradedBy`); delete (resetAttempt) |
 | `announcements` | read (active and verified students only) | read all; write |
 | `auditLogs` | none | create own entries; read all |
 
@@ -443,7 +466,7 @@ Notes:
 
 ### Rules tests
 
-Each row has allowed and denied cases. Additional required cases: reading/writing an unlisted collection is denied; a suspended student is denied everything except reading their own profile; a student whose email is not verified is denied everything except reading their own profile; a student cannot change `status` and cannot change `deviceId` once set; an assistant can grade an exam and add content but cannot add or remove staff; editing or deleting a question of a published exam/homework is denied; writing an `answer` field into a graded question is denied; a second exam start is denied; writing answers after the deadline is denied; reading `examKeys` as a student is denied; reading `lessonVideos` while locked, suspended, or with the course unpublished is denied, and a video that is not `status == 'ready'` is denied; reading an attachment's Storage object in the same cases is denied; a homework resubmission before `dueAt` is allowed and must clear the previous manual grade and review fields, after `dueAt` it is denied; a student can read their own `staffRequests/{uid}` and own `staff/{uid}` but cannot list either collection; unpublishing or deleting an exam/homework that already has a submission is denied; updating a submitted homework/exam as a student is denied.
+Each row has allowed and denied cases. Additional required cases: reading/writing an unlisted collection is denied; a suspended student is denied everything except reading their own profile; a student whose email is not verified is denied everything except reading their own profile; a student cannot change `status` and cannot change `deviceId` once set; an assistant can grade an exam and add content but cannot add or remove staff; editing or deleting a question of a published exam/homework is denied; writing an `answer` field into a graded question is denied; a second exam start is denied; writing answers after the deadline is denied; reading `examKeys` as a student is denied; reading `lessonVideos` while locked, suspended, or with the course unpublished is denied, and a video that is not `status == 'ready'` is denied; reading an attachment's Storage object in the same cases is denied; a homework resubmission before `dueAt` is allowed and must clear the previous manual grade and `reviews` (reset to `{}`), after `dueAt` it is denied; a student cannot write `reviews`, `manualScore` or `finalScore`; staff can add one `reviews.{qId}` entry while the submission stays `needsReview`; exam submissions have no deadline-extension field; a student can read their own `staffRequests/{uid}` and own `staff/{uid}` but cannot list either collection; unpublishing or deleting an exam/homework that already has a submission is denied; updating a submitted homework/exam as a student is denied.
 
 ---
 
@@ -463,14 +486,15 @@ These are the key operations, not an exhaustive list. Each is a Service method t
 | `uploadVideo` / `replaceVideo` | `POST /lessons/:id/video` | Teacher app creates the Bunny video, uploads from the phone, updates `lessonVideos` status; replace keeps the old video until the new one is ready |
 | `getAttachmentUrl(lessonId, attachmentId)` | `GET /lessons/:id/attachments/:attachmentId` | Storage read under Storage rules |
 | `saveProgress` | `PUT /progress/:lessonId` | Direct write |
-| `publishHomework` / `publishExam` | `POST /…/publish` | Staff app copies safe questions, writes keys |
+| `publishHomework` / `publishExam` | `POST /…/publish` | Staff app copies safe questions with their custom points, sets `totalPoints` = sum of question points, writes keys |
 | `submitHomework` | `POST /homeworks/:id/submit` | Client create/update; instant local grading of MCQ/TF; a resubmission before `dueAt` replaces the previous attempt |
-| `recalcHomeworkScores` | `POST /homeworks/:id/recalculate` | Staff app recomputes, keeps manual scores |
-| `gradeOpenAnswer` | `PATCH /submissions/:id/answers/:qId` | Staff write + audit log |
+| `recalcHomeworkScores` | `POST /homeworks/:id/recalculate` | Staff app recomputes objective scores, keeps `reviews`, recalculates `manualScore`/`finalScore`, sets `scoreVerified = true` |
+| `saveAnswerReview` | `PATCH /submissions/:id/reviews/:qId` | Staff writes one entry `reviews.{qId}` (score 0..points, optional comment, reviewedAt, reviewedBy); the submission stays `needsReview` |
+| `finishReview` | `POST /submissions/:id/review/complete` | Staff app requires every open question to have a review, then computes `manualScore` and `finalScore = autoScore + manualScore`, sets `graded`, `gradedAt`, `gradedBy`, creates the notification; re-running recalculates |
 | `startExam` | `POST /exams/:id/start` | Create submission (rule-checked, online) |
 | `saveExamAnswers` / `submitExam` | `PUT` / `POST /submissions/:id/…` | Update before derived deadline |
 | `gradeExam` | `POST /exams/:id/grade` | After the window closes: staff app computes the objective scores in chunks of about 400 submissions and sets the exam `graded` in the final write; results visible immediately, submissions with open answers become `needsReview`; re-running is safe |
-| `extendDeadline` | `POST /admin/deadlines` | Staff writes `users/{uid}/deadlines/{homeworkId}` or `extendedDeadlineAt`; audit log |
+| `extendDeadline` | `POST /admin/deadlines` | Staff writes `users/{uid}/deadlines/{homeworkId}` (homework only; exams cannot be extended); audit log |
 | `resetDevice` / `resetExamAttempt` | `POST /admin/…` | Staff writes + audit log |
 | `deleteStudentData` | `DELETE /admin/students/:uid` | Staff app deletes the student's Firestore documents in batches (profile, unlocks, progress, deadlines, notifications, submissions); Auth account removed from the console per the runbook; audit log |
 | `postAnnouncement` / `sendNotification` | `POST /announcements`, `/notifications` | Staff app writes; per-student notifications fan out in chunks of about 400 |
@@ -504,7 +528,7 @@ Practice mode, any number of times, nothing stored. The question documents inclu
 
 ### Exam
 
-List shows Upcoming / Open now / Finished. Rules screen. Start (online only; server sets `startedAt`), questions load (shuffled per student when `shuffle` is on), answers autosave (debounced ~8 s), submit or time-up. **Switching apps or leaving the app submits the exam at once** with the answers entered so far. **If the app is killed** while the exam is in progress, the next launch sees the local "exam in progress" marker and submits the exam immediately with the server-saved answers — the student cannot continue. If the student never reopens, the exam is graded as submitted at the deadline. **Result:** the objective score appears as soon as staff tap **Grade exam** (only available after the window closes) and the app shows a notification; open answers show "Pending review" until staff grade them, then the final score and comments appear. Until **Grade exam**, the student sees only their own answers. Edge cases: app killed (see above; answers already saved on the server count), no internet (no offline mode: a banner warns that the connection dropped, the app keeps the unsaved answers on screen and retries; answers count only if the server receives them before the deadline), changed device clock (irrelevant).
+List shows Upcoming / Open now / Finished. Rules screen. Start (online only; server sets `startedAt`), questions load (shuffled per student when `shuffle` is on), answers autosave (debounced ~8 s), submit or time-up. **Switching apps or leaving the app submits the exam** by locking input, cancelling the debounce, flushing the latest answers, waiting for the server acknowledgment, submitting, and showing the confirmed submission state (steps in section 3.4). **If the app is killed** while the exam is in progress, the next launch sees the local "exam in progress" marker and submits the exam immediately with the server-saved answers — the student cannot continue. If the student never reopens, the exam is graded as submitted at the deadline. **Result:** the objective score appears as soon as staff tap **Grade exam** (only available after the window closes) and the app shows a notification; open answers show "Pending review" until staff grade them, then the final score and comments appear. Until **Grade exam**, the student sees only their own answers. Edge cases: app killed (see above; answers already saved on the server count), no internet (no offline mode: a banner warns that the connection dropped, the app keeps the unsaved answers on screen and retries; answers count only if the server receives them before the deadline), changed device clock (irrelevant).
 
 ### Grade exam
 
@@ -512,7 +536,7 @@ Available only once the exam window has closed. The staff app loads `examKeys` a
 
 ### Review queue
 
-Items in `needsReview`: open homework answers (right after submit) and open exam answers (right after **Grade exam**). Grade per question with a comment. "Done" computes the total, sets the submission `graded`, creates a notification. The student has already been seeing the objective result while open answers wait here.
+Items in `needsReview`: open homework answers (right after submit) and open exam answers (right after **Grade exam**). The list shows `n / total` reviewed and a **Resume** label when part of the review is already saved. Inside a submission, each open question shows the student's answer, the question's points, a score field (0 up to the points) and an optional comment. Each question is saved on its own with one small write (`reviews.{qId}`), so staff can grade some questions, close the app, lose connection or switch to another submission and come back later — the saved reviews remain and the next unreviewed question is shown. **Finish review** (enabled only when every open question is reviewed) calculates `manualScore` = sum of scores and `finalScore = autoScore + manualScore`, sets the submission `graded` with `gradedAt`/`gradedBy`, and creates a notification. Re-running it recalculates the same values. The student keeps seeing the objective result and "Pending review" for open answers while `needsReview`; the per-question scores and comments appear once the submission is `graded`.
 
 ### Onboarding
 
@@ -524,7 +548,7 @@ Items in `needsReview`: open homework answers (right after submit) and open exam
 
 ### Admin tools
 
-Revoke unlock (video and attachments lock again; an already-copied URL still works), revoke code batch, reset exam attempt (deletes the submission so the student can start again while the window is open and the exam is not graded), extend a homework or exam deadline, reset device. Every action writes an audit log.
+Revoke unlock (video and attachments lock again; an already-copied URL still works), revoke code batch, reset exam attempt (deletes the submission so the student can start again while the window is open and the exam is not graded), extend a homework deadline (exams cannot be extended), reset device. Every action writes an audit log.
 
 ### Account and session
 
@@ -562,11 +586,11 @@ The app requires an internet connection; there is deliberately **no offline mode
 
 ### Student app
 
-Splash, Login/Register (email + password or Google), Forgot password, Verify email (resend), Home (continue watching, upcoming exams, pending homework), My Courses, Course, Lesson (player, files, homework), Unlock dialog, My Videos (unlocked + progress), Homework history and grades, Homework attempt, Homework result (objective part immediately, updates after review, correct answers when `showAnswers`), Revision (instant per-question check), Exams list, Exam rules, Exam taking (timer, navigator, flag question), Exam result (objective score appears when staff have graded; open answers show "Pending review" until reviewed), Grades overview (chart; shows student name, course, assessment, score), Notifications, Profile and Settings (edit name/phone, language, change password, sign out, privacy policy link).
+Splash, Login/Register (email + password or Google), Forgot password, Verify email (resend), Home (Continue watching = progress ordered by `updatedAt`, Upcoming exams, Pending homework; query strategy in section 5), My Courses, Course, Lesson (player, files, homework), Unlock dialog, My Videos (unlocks joined with lesson metadata and progress), Homework history and grades, Homework attempt, Homework result (objective part immediately, updates after review, correct answers when `showAnswers`), Revision (instant per-question check), Exams list, Exam rules, Exam taking (timer, navigator, flag question), Exam result (objective score appears when staff have graded; open answers show "Pending review" until reviewed), Grades overview (chart; shows student name, course, assessment, score), Notifications, Profile and Settings (edit name/phone, language, change password, sign out, privacy policy link).
 
 ### Teacher dashboard (separate Flutter mobile app)
 
-Login (email + password or Google; "Waiting for activation" screen for a new assistant, switching live on approval), Overview, Courses and Lessons, Video upload (from the phone: progress, pause/resume, retry, status, replace), Code generator (one lesson per code, batches, CSV/PDF export, search, revoke), Question bank (add/edit, CSV/Excel import), Homework builder, Exam builder, Review queue, Grade exam (progress n/N), Students (progress, grades, suspend, reset device, reset attempt, revoke, extend deadline, delete student data), Results export, Announcements, Assistants (approve requests, remove), Audit log, Settings (language, change password, sign out — clears the Bunny key — Bunny key in device keystore).
+Login (email + password or Google; "Waiting for activation" screen for a new assistant, switching live on approval), Overview, Courses and Lessons, Video upload (from the phone: progress, pause/resume, retry, status, replace), Code generator (one lesson per code, batches, CSV/PDF export, search, revoke), Question bank (add/edit, CSV/Excel import), Homework builder, Exam builder, Review queue (per-question score + comment, resume n/total, Finish review), Grade exam (progress n/N), Students (progress, grades, suspend, reset device, reset attempt, revoke, extend homework deadline, delete student data), Results export, Announcements, Assistants (approve requests, remove), Audit log, Settings (language, change password, sign out — clears the Bunny key — Bunny key in device keystore).
 
 ---
 
@@ -582,11 +606,14 @@ Login (email + password or Google; "Waiting for activation" screen for a new ass
 | Homework attempts | Unlimited before `dueAt`; the latest attempt replaces the previous one and counts |
 | Revision | Unlimited, ungraded, nothing stored; instant per-question feedback: correct shows "Correct"; wrong shows the student's answer marked wrong and the correct answer with its explanation |
 | Exam attempts | 1 |
+| Exam extension | None: an exam deadline is fixed at `min(startedAt + durationMin, endAt)`. Only homework deadlines can be extended per student |
 | Grade exam | Available only after the exam window closes; writes in chunks; the exam becomes `graded` only after all submissions are written |
 | Shuffle | When `shuffle` is on, exam question order is shuffled per student; options are not shuffled |
-| Leaving an exam | Switching apps or going to background submits the exam at once with the answers entered so far. If the app is killed, the next launch submits it immediately (the student cannot continue); if never reopened, it is graded as submitted at the deadline. Saved answers count |
+| Leaving an exam | Switching apps or going to background runs: lock input → cancel debounce → flush latest answers → wait for server acknowledgment → submit → show the confirmed submission state. If the app is killed, the next launch runs the same sequence (the student cannot continue); if never reopened, it is graded as submitted at the deadline. Saved answers count |
 | Homework results | Objective parts immediately on submit; final result as soon as open answers are reviewed; correct answers shown when `showAnswers` is on |
 | Exam results | Objective part visible immediately when staff tap **Grade exam**; open answers show "Pending review" until graded, then the final score appears; no separate release step |
+| Points per question | Custom per question (copied from the question bank, editable in the builder); the total is the sum of question points. No equal-weight policy |
+| Open-answer review | Each open question is reviewed on its own: score from 0 to the question's points plus an optional comment, saved per question so the review can be paused and resumed. **Finish review** calculates `manualScore` and `finalScore` once every open question is reviewed |
 | Open question score | Teacher's/assistant's score is final |
 | Score verification | **Recalculate** sets `scoreVerified`; verified results show a badge |
 | Code | Single use, bound to first student, no expiry (good until used or revoked); targets one lesson |
@@ -651,8 +678,11 @@ The single place to check what has been decided. Details live in the referenced 
 | Homework | Unlimited attempts before the due date; the latest attempt replaces the previous one and counts. Objective results immediately on submit; open answers "Pending review" until reviewed, then final score and notification. `showAnswers` shows the correct answers in the result |
 | Revision | Unlimited, ungraded, nothing stored. Instant per-question feedback: correct shows "Correct"; wrong shows the student's answer marked wrong next to the correct answer with its explanation |
 | Exams | One attempt, one window, deadline derived by rules from server time. Question order shuffled per student when `shuffle` is on. Switching apps or backgrounding submits the exam at once; if the app is killed, the next launch submits it immediately, or it is graded as submitted at the deadline if never reopened. **Grade exam** only after the window closes, in chunks; objective results visible immediately; open answers pending until reviewed |
+| Scoring | Custom points per question, copied from the bank and editable in the builder; total = sum of question points |
+| Open-answer review | One review entry per open question (`score` 0..points + optional comment), saved one question at a time so it can be paused and resumed; **Finish review** calculates `manualScore` and `finalScore` once every open question is reviewed |
 | Results release | No separate release step |
-| Background counter | Removed; app switch and kill-then-relaunch auto-submit instead |
+| Background counter | Removed. Leaving the app: lock input → cancel debounce → flush answers → wait for acknowledgment → submit → confirmed state; after a kill the same sequence runs on next launch |
+| Exam extension | Removed; an exam deadline is fixed and cannot be extended |
 | Score verification | **Recalculate** sets `scoreVerified`; verified results show a badge |
 
 ### Platforms, data and scale
@@ -839,9 +869,9 @@ repo/
 | 1 | 2-3 | Auth (email/password + Google), forgot password, email verification, staff roles and staff requests (live activation), device lock, single-class visibility, courses/lessons CRUD, student course list, onboarding states |
 | 2 | 4-5 | Video upload from the teacher's phone (progress, pause/resume, retry, status), `lessonVideos` gating, player with speed control, moving watermark, progress and resume, replace video, attachments + Storage rules |
 | 3 | 6 | Codes (one lesson per code, no expiry): generate, export, redeem, revoke. My Videos screen |
-| 4 | 7-8 | Question bank with CSV/Excel import + validation and images, homework builder and publish, unlimited attempts with resubmission, instant objective results, review queue, history and grades |
+| 4 | 7-8 | Question bank with CSV/Excel import + validation and images, homework builder with custom per-question points and publish, unlimited attempts with resubmission, instant objective results, per-question review (resumable, Finish review), history and grades |
 | 5 | 9 | Revision mode (instant per-question feedback), in-app notifications with automatic triggers and chunked fan-out, announcements, onboarding/admin flows, force-update via Remote Config |
-| 6 | 10-11 | Exams: builder, shuffle, rules-enforced timer, autosave, app-switch/relaunch auto-submit, chunked **Grade exam** with immediate objective results, open-answer review after |
+| 6 | 10-11 | Exams: builder with custom points, shuffle, rules-enforced timer, autosave, leaving/relaunch submit sequence, chunked **Grade exam** with immediate objective results, per-question open-answer review after |
 | 7 | 12 | Grades overview, results and code-sheet exports, remaining admin tools (delete student data), audit log |
 | 8 | 13 | Hardening: full rules tests, exam load test, Arabic QA, pilot with 20-50 students |
 
@@ -852,10 +882,10 @@ Rules and Storage tests for each feature are written in the sprint that builds t
 ## 18. Testing
 
 - **Rules tests (most important):** every allowed and denied case from section 6, for Firestore and Storage. Examples: redeeming a used code, reading `lessonVideos` or an attachment while locked / suspended / course unpublished, reading a video whose status is not `ready` (denied), writing answers after the deadline, starting an exam twice, writing scores as a student, reading `examKeys` as a student, an assistant grading an exam (allowed) versus adding staff (denied), editing a question of a published exam, adding `answer` to a graded question, suspended student access, an unverified email/password student reading content (denied), resubmitting a homework before `dueAt` (allowed, manual grade cleared) and after `dueAt` (denied), reading own `staffRequests`/`staff` doc but not listing them, unpublishing an exam/homework that already has a submission (denied).
-- **Unit tests:** grading, deadline derivation, code normalization/hash, completion rule (including 2× speed), video status mapping and replace/promote logic, results-visible-on-grade logic, chunked grading and fan-out, homework resubmission reset, question-import validation, CSV export encoding (BOM, Arabic), notification triggers.
-- **Widget/integration:** onboarding, unlock, homework with immediate result and resubmission, revision feedback (correct / wrong + correct answer), exam flow with a fake clock (background auto-submit), teacher **Grade exam** making results appear, video upload with progress/status and replace promotion, force-update screen.
+- **Unit tests:** grading with custom points, final score from reviews (sum of per-question scores, Finish review enabled only when every open question is reviewed, recalculate idempotent), deadline derivation (exam deadline fixed, no extension), code normalization/hash, completion rule (including 2× speed), video status mapping and replace/promote logic, results-visible-on-grade logic, chunked grading and fan-out, homework resubmission reset (clears reviews and manual score), question-import validation, CSV export encoding (BOM, Arabic), notification triggers.
+- **Widget/integration:** onboarding, unlock, homework with immediate result and resubmission, revision feedback (correct / wrong + correct answer), exam flow with a fake clock and a backgrounding test that checks the six submit steps (input locked, debounce cancelled, flush acknowledged, submitted, confirmed state shown), Review queue (save per-question score + comment, leave and resume, Finish review calculates the final score), teacher **Grade exam** making results appear, video upload with progress/status and replace promotion, Home/My Videos query strategy against the Firestore emulator, force-update screen.
 - **Load test:** up to 1,000 simulated students starting an exam and autosaving (start with 300, then scale to the 500–1,000 target cohort); a 1,000-student exam grading run to prove the chunking and resume.
-- **Manual checklist:** switch apps mid-exam (exam submits), force-kill mid-exam then reopen (submits immediately, cannot continue), force-kill and never reopen (treated as submitted at the deadline), airplane mode (clear "no internet" state, nothing queued), change device clock, two devices, wrong code many times, RTL on small screens, Arabic CSV opens correctly in Excel, upload a long video from a real phone, interrupt the network mid-upload and resume, replace a video while a student is watching (old keeps playing until the new one is ready), watermark moves, speed buttons.
+- **Manual checklist:** switch apps mid-exam (exam submits and shows the confirmed state), leave the exam in airplane mode (shows "Not submitted — no internet", nothing submitted, retries), force-kill mid-exam then reopen (submits immediately, cannot continue), force-kill and never reopen (treated as submitted at the deadline), start a review, kill the teacher app, reopen and resume (saved per-question reviews remain), airplane mode (clear "no internet" state, nothing queued), change device clock, two devices, wrong code many times, RTL on small screens, Arabic CSV opens correctly in Excel, upload a long video from a real phone, interrupt the network mid-upload and resume, replace a video while a student is watching (old keeps playing until the new one is ready), watermark moves, speed buttons.
 
 ---
 
@@ -880,6 +910,7 @@ Projects: dev and prod. CI runs lint, tests, and rules tests, then deploys rules
 | Attachment links shared | Gated Storage rules now; signed URLs later |
 | Code leaks | Single-use, high-entropy, revoke, App Check |
 | Score tampering | Exams graded only by the teacher app; homework "Recalculate" |
+| Review interrupted (app closed, connection lost) | Each open question is saved as its own review entry; the queue shows n/total and resumes; Finish review is safe to re-run |
 | Unlimited homework attempts with visible answer keys | Re-submitting to improve the score | Accepted: homework is practice; exams stay one attempt |
 | Auto-submit on app switch / relaunch is client-enforced | A modified app or cleared app data bypasses the local marker; never reopening leaves the exam open to the deadline | Saved answers still count; backend exam mode later |
 | Exam day load | Debounced autosave, load test, chunked grading |
