@@ -13,6 +13,139 @@ class VideoService {
 
   final VideoRepository _repository;
 
+  FutureResult<LessonVideo?> getLessonVideo(String lessonId) =>
+      _repository.getLessonVideo(lessonId);
+
+  /// Uploads a new lesson video or stages a replacement as `pendingVideo`.
+  FutureResult<LessonVideo> uploadVideo({
+    required String lessonId,
+    required String libraryId,
+    required String title,
+    required String filePath,
+    required String uploadedBy,
+    required bool isReplacement,
+    void Function(double progress)? onProgress,
+  }) async {
+    if (libraryId.trim().isEmpty || title.trim().isEmpty || filePath.isEmpty) {
+      return Left(Failure.validation('error_validation'));
+    }
+    final existingRes = await _repository.getLessonVideo(lessonId);
+    return existingRes.fold(Left.new, (existing) async {
+      final createRes = await _repository.createBunnyVideo(
+        libraryId: libraryId.trim(),
+        title: title.trim(),
+      );
+      return createRes.fold(Left.new, (videoId) async {
+        final now = DateTime.now().toUtc();
+        final replace = isReplacement && existing != null && existing.isReady;
+        final building = replace
+            ? LessonVideo(
+                lessonId: lessonId,
+                provider: FirebaseConstants.bunnyProvider,
+                libraryId: libraryId.trim(),
+                videoId: existing.videoId,
+                hlsUrl: existing.hlsUrl,
+                thumbnailUrl: existing.thumbnailUrl,
+                durationSec: existing.durationSec,
+                status: existing.status,
+                uploadedAt: existing.uploadedAt,
+                uploadedBy: existing.uploadedBy,
+                updatedAt: now,
+                pendingVideo: PendingVideo(
+                  videoId: videoId,
+                  status: VideoStatus.uploading,
+                ),
+              )
+            : LessonVideo(
+                lessonId: lessonId,
+                provider: FirebaseConstants.bunnyProvider,
+                libraryId: libraryId.trim(),
+                videoId: videoId,
+                hlsUrl: '',
+                thumbnailUrl: '',
+                durationSec: 0,
+                status: VideoStatus.uploading,
+                uploadedAt: now,
+                uploadedBy: uploadedBy,
+                updatedAt: now,
+              );
+        final saved = await _repository.saveLessonVideo(building);
+        if (saved.isLeft()) return saved.map((_) => building);
+        final uploadRes = await _repository.uploadBunnyVideoFile(
+          libraryId: libraryId.trim(),
+          videoId: videoId,
+          filePath: filePath,
+          onProgress: onProgress,
+        );
+        final next = uploadRes.isLeft()
+            ? _withUploadFailure(
+                building,
+                replace ? videoId : null,
+                uploadRes.fold((f) => f.message, (_) => 'error_internal'),
+                now,
+              )
+            : _withUploadStatus(building, replace ? videoId : null, VideoStatus.processing, now);
+        await _repository.saveLessonVideo(next);
+        return uploadRes.fold(Left.new, (_) => Right(next));
+      });
+    });
+  }
+
+  LessonVideo _withUploadStatus(
+    LessonVideo video,
+    String? pendingId,
+    VideoStatus status,
+    DateTime now,
+  ) {
+    final pending = video.pendingVideo;
+    return LessonVideo(
+      lessonId: video.lessonId,
+      provider: video.provider,
+      libraryId: video.libraryId,
+      videoId: video.videoId,
+      hlsUrl: video.hlsUrl,
+      thumbnailUrl: video.thumbnailUrl,
+      durationSec: video.durationSec,
+      status: pendingId == null ? status : video.status,
+      uploadedAt: video.uploadedAt,
+      uploadedBy: video.uploadedBy,
+      updatedAt: now,
+      pendingVideo: pending == null
+          ? null
+          : PendingVideo(videoId: pending.videoId, status: status),
+    );
+  }
+
+  LessonVideo _withUploadFailure(
+    LessonVideo video,
+    String? pendingId,
+    String error,
+    DateTime now,
+  ) {
+    final pending = video.pendingVideo;
+    return LessonVideo(
+      lessonId: video.lessonId,
+      provider: video.provider,
+      libraryId: video.libraryId,
+      videoId: video.videoId,
+      hlsUrl: video.hlsUrl,
+      thumbnailUrl: video.thumbnailUrl,
+      durationSec: video.durationSec,
+      status: pendingId == null ? VideoStatus.failed : video.status,
+      error: pendingId == null ? error : video.error,
+      uploadedAt: video.uploadedAt,
+      uploadedBy: video.uploadedBy,
+      updatedAt: now,
+      pendingVideo: pending == null
+          ? null
+          : PendingVideo(
+              videoId: pending.videoId,
+              status: VideoStatus.failed,
+              error: error,
+            ),
+    );
+  }
+
   /// Fetches ready video playback details for an unlocked student.
   FutureResult<LessonVideo> getPlayback(String lessonId) async {
     final res = await _repository.getLessonVideo(lessonId);
@@ -99,6 +232,12 @@ class VideoService {
     );
     return res.map((_) => completed);
   }
+
+  FutureResult<WatchProgress?> getProgress({
+    required String uid,
+    required String lessonId,
+  }) =>
+      _repository.getProgress(uid: uid, lessonId: lessonId);
 
   FutureResult<List<WatchProgress>> getContinueWatching(String uid) =>
       _repository.getContinueWatching(uid: uid, limit: 5);

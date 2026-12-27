@@ -56,6 +56,15 @@ class FirebaseQuestionBankRepository implements QuestionBankRepository {
       });
 
   @override
+  FutureResult<BankQuestion?> getQuestion(String questionId) =>
+      _guard(() async {
+        final snap = await _col.doc(questionId).get();
+        if (!snap.exists || snap.data() == null) return null;
+        return QuestionModel.fromJson({...snap.data()!, 'id': snap.id})
+            .toDomain();
+      });
+
+  @override
   FutureResult<BankQuestion> saveQuestion(BankQuestion q) => _guard(() async {
         final ref = q.id.isEmpty ? _col.doc() : _col.doc(q.id);
         await ref.set(_toMap(q, isCreate: q.id.isEmpty), SetOptions(merge: true));
@@ -95,6 +104,10 @@ class FirebaseQuestionBankRepository implements QuestionBankRepository {
         await _storage.ref(path).putData(bytes);
         return path;
       });
+
+  @override
+  FutureResult<String> getImageUrl(String storagePath) =>
+      _guard(() => _storage.ref(storagePath).getDownloadURL());
 
   Map<String, dynamic> _toMap(BankQuestion q, {required bool isCreate}) => {
         'type': q.type.name,

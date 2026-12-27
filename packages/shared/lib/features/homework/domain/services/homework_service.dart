@@ -14,11 +14,15 @@ class HomeworkService {
     required this._repository,
     required this._serverClock,
     required this._logAudit,
+    this.onPublished,
+    this.onReviewFinished,
   });
 
   final HomeworkRepository _repository;
   final ServerClock _serverClock;
   final Future<void> Function(String, String, String, Map<String, dynamic>) _logAudit;
+  final Future<void> Function(Homework homework)? onPublished;
+  final Future<void> Function(String studentUid, String submissionId)? onReviewFinished;
 
   /// Submits (or resubmits) a homework attempt before effective `dueAt`.
   /// Always resets previous manual grade & `reviews` on resubmission.
@@ -135,10 +139,13 @@ class HomeworkService {
     );
     await res.fold(
       (_) async {},
-      (_) => _logAudit('finishReview', 'homeworkSubmission', submission.id, {
-        'manualScore': manual,
-        'finalScore': finalScore,
-      }),
+      (_) async {
+        await _logAudit('finishReview', 'homeworkSubmission', submission.id, {
+          'manualScore': manual,
+          'finalScore': finalScore,
+        });
+        await onReviewFinished?.call(submission.studentId, submission.id);
+      },
     );
     return res;
   }
@@ -195,6 +202,109 @@ class HomeworkService {
     );
     return res;
   }
+
+  FutureResult<Homework?> getHomework(String homeworkId) =>
+      _repository.getHomework(homeworkId);
+
+  FutureResult<List<Homework>> getHomeworksForLesson({
+    required String lessonId,
+    required bool publishedOnly,
+  }) =>
+      _repository.getHomeworksForLesson(
+        lessonId: lessonId,
+        publishedOnly: publishedOnly,
+      );
+
+  FutureResult<Homework> saveHomework(Homework homework) =>
+      _repository.saveHomework(homework);
+
+  FutureResult<List<HomeworkQuestion>> getQuestions(String homeworkId) =>
+      _repository.getQuestions(homeworkId);
+
+  FutureResult<Unit> saveDraftQuestions({
+    required String homeworkId,
+    required List<HomeworkQuestion> questions,
+    required bool isRevision,
+  }) =>
+      _repository.saveDraftQuestions(
+        homeworkId: homeworkId,
+        questions: questions,
+        isRevision: isRevision,
+      );
+
+  FutureResult<Unit> publishHomework({
+    required Homework homework,
+    required List<HomeworkQuestion> questions,
+    required HomeworkKey? key,
+  }) async {
+    if (questions.isEmpty) {
+      return Left(Failure.validation('error_validation'));
+    }
+    if (!homework.isRevision && key == null) {
+      return Left(Failure.validation('error_validation'));
+    }
+    final savedQuestions = await _repository.saveDraftQuestions(
+      homeworkId: homework.id,
+      questions: questions,
+      isRevision: homework.isRevision,
+    );
+    if (savedQuestions.isLeft()) return savedQuestions;
+    final res = await _repository.publishHomework(
+      homework: homework,
+      questions: questions,
+      key: key,
+    );
+    await res.fold(
+      (_) async {},
+      (_) async {
+        await _logAudit('publishHomework', 'homework', homework.id, {
+          'title': homework.title,
+          'kind': homework.kind.name,
+        });
+        await onPublished?.call(homework);
+      },
+    );
+    return res;
+  }
+
+  FutureResult<Unit> unpublishOrDeleteCheck(String homeworkId) =>
+      _repository.unpublishOrDeleteCheck(homeworkId);
+
+  FutureResult<Unit> unpublishHomework(String homeworkId) async {
+    final res = await _repository.unpublishHomework(homeworkId);
+    await res.fold(
+      (_) async {},
+      (_) => _logAudit('unpublishHomework', 'homework', homeworkId, {}),
+    );
+    return res;
+  }
+
+  FutureResult<Unit> deleteDraftHomework(String homeworkId) async {
+    final res = await _repository.deleteDraftHomework(homeworkId);
+    await res.fold(
+      (_) async {},
+      (_) => _logAudit('deleteHomework', 'homework', homeworkId, {}),
+    );
+    return res;
+  }
+
+  FutureResult<HomeworkKey?> getHomeworkKey(String homeworkId) =>
+      _repository.getHomeworkKey(homeworkId);
+
+  FutureResult<HomeworkSubmission?> getSubmission(String submissionId) =>
+      _repository.getSubmission(submissionId);
+
+  FutureResult<Unit> deleteSubmission(String submissionId) async {
+    final res = await _repository.deleteSubmission(submissionId);
+    await res.fold(
+      (_) async {},
+      (_) => _logAudit('deleteSubmission', 'homeworkSubmission', submissionId, {}),
+    );
+    return res;
+  }
+
+  FutureResult<List<StudentDeadline>> getStudentDeadlines(String uid) =>
+      _repository.getStudentDeadlines(uid);
 
   FutureResult<List<HomeworkSubmission>> getStudentSubmissions(String uid) =>
       _repository.getStudentSubmissions(uid);
